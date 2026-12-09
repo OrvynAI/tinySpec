@@ -1,0 +1,11 @@
+{
+  "app_id": "0x1001",
+  "app_version": 94,
+  "min_runtime_api": "0x00010023",
+  "required_capabilities": [
+    "wifi",
+    "ble"
+  ],
+  "stack_size": 12288,
+  "auto_start": true
+}

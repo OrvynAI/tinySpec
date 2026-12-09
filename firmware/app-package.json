@@ -1,0 +1,21 @@
+{
+  "target": "esp32c3",
+  "board": "tinyspec-c3",
+  "profile": 1414742881,
+  "ram_base": 1070224112,
+  "size": 326705,
+  "crc32": 56306905,
+  "sha256": "ab218329e0efe25250ed3dd83a28d707358da92c727f289b4c8f8349ed8a6b7d",
+  "runtime_sha256": "977b67bbabc27890a92b65e74155d9875d470b74fb0ccb7a74499d9a2d684184",
+  "manifest": {
+    "app_id": "0x1001",
+    "app_version": 94,
+    "min_runtime_api": "0x00010023",
+    "required_capabilities": [
+      "wifi",
+      "ble"
+    ],
+    "stack_size": 12288,
+    "auto_start": true
+  }
+}

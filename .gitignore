@@ -1,0 +1,8 @@
+/build/
+/local.mk
+__pycache__/
+*.pyc
+*.egg-info/
+/.venv/
+/dist/
+.DS_Store

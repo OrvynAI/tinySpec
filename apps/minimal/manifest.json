@@ -1,0 +1,8 @@
+{
+  "app_id": "0x2001",
+  "app_version": 1,
+  "min_runtime_api": "0x00010002",
+  "required_capabilities": ["display"],
+  "stack_size": 4096,
+  "auto_start": false
+}

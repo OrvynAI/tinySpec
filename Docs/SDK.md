@@ -1,0 +1,60 @@
+# tinySpec SDK 开发与发行
+
+## 工程维护者导出
+
+从完整当前 App 构建，不以旧隔离 App 为模板：
+
+```sh
+make env-check
+make check
+make sdk-export SDK_OUTPUT=/absolute/path/to/new/tinyspec-sdk
+```
+
+`sdk-export` 先构建 Runtime 和完整 hello，再从匹配 ELF 提取 App RAM 地址与架构参数，检查代码/常量窗口和包身份，导出 `sdk.json`。地址及限制仍以 `targets/esp32c3/profile.json` 为源；不手填 RAM 地址，不修改 build 下生成文件。
+
+导出目录必须不存在，失败不会留下半成品发行目录。使用明确允许清单，包含公开头文件、共享工具、完整 App 的 C/头文件/Web 源码和资源、最小示例、匹配固件与许可证。排除 Runtime/IAP 源码、Runtime ELF、数据库、逐台标定记录、USB备份、local.mk、私有配置和工作输出。App 的旧矩阵预览表在导出时放入 App include，并改成本地引用。
+
+发行目录包含 `SHA256SUMS.json`（完整文件清单）、`firmware/runtime-build.json`（内部构建身份）、`firmware/app-package.json`、Runtime 二进制及预编译完整 hello。所有文件均以生成时的实际内容冻结；发布前在干净目录构建 hello 和 minimal。源码工作区和设备已安装版本须分别记录。
+
+## 独立开发
+
+在导出目录安装 `requirements.txt`。编译器版本从 `sdk.json` 读取；可使用 Espressif 工具安装器安装匹配的 RISC-V 工具链，将编译器放到 PATH 或传入 GCC 的绝对路径。构建只调用 GCC、链接器和 objdump，不检查 IDF 仓库或调用 idf.py。当前主机安装工具使用 POSIX 文件锁，支持 macOS/Linux；Windows 请使用带 USB 访问的 Linux 环境，尚无原生 Windows 支持。
+
+```sh
+make app-build APP=minimal GCC=/path/to/riscv32-esp-elf-gcc
+make app-build APP=hello GCC=/path/to/riscv32-esp-elf-gcc
+make app-install APP=hello PORT=/dev/cu.usbmodemXXXX
+make app-start PORT=/dev/cu.usbmodemXXXX
+make app-status PORT=/dev/cu.usbmodemXXXX
+make monitor PORT=/dev/cu.usbmodemXXXX
+```
+
+也可安装预编译官方包：`make app-install PACKAGE=firmware/hello.xapp PORT=...`。安装前校验本地布局，写入前再以设备真实 API、RAM 地址、capabilities 检查；旧 App 必须协作停止才会覆盖。
+
+自建 App 放在 `apps/<name>/src/` 和 `include/`，入口为 `src/main.c` 的 `int app_main(const RuntimeApi *api)`。从 minimal 复制 manifest 和 app.ld，为 App 分配独立非零 app_id，再运行 `make app-build APP=<name>`；工具链由根 Makefile 共享。C 代码使用 freestanding 环境，只有共享 memory.c 的 memcpy/memset/memmove/memcmp，不能默认使用完整 libc、浮点数学库、ESP-IDF 或 FreeRTOS 符号。
+
+`manifest.json` 指定 app_version、min_runtime_api、required_capabilities、stack_size 和 auto_start。输出为 `build/apps/<name>/<name>.xapp` 及哈希元数据。当前 XAN3 不内嵌完整 profile，分发时应一并提供对应 SDK/profile 元数据，不跨产品混装。
+
+## 兼容性与发布门槛
+
+SDK 与一份确切 Runtime 二进制匹配，API版本、profile、RAM、映射窗口不能靠开发者手改规避校验。新 App 使用新 API 时提高 min_runtime_api。可选接口调用前检查 version、size 和函数指针；capabilities 仅表示设备功能，不能用作访问权限。
+
+API函数表以追加为原则；既有字段的偏移和含义不得静默变化。改变固定尺寸请求/响应结构、RAM布局或ABI时更新 profile_id，重建 Runtime/App。不同 profile 是否可继续运行旧 App 要单独验证，不因相同 API 主版本便承诺二进制兼容。仅启动/RTC 契约或 Flash 分区及写入边界改变时更新 boot_profile_id 并更新 IAP；Runtime API 升级不得要求更新 IAP。
+
+完整 hello 回归需保留 GLASS、P01、UV、Ra来源、按键/待机组合、电池反色与充电显示、热点Web。主机检查通过后，仍需记录 IAP→Runtime→App 启动、App停止与替换、休眠/唤醒、无线与测量恢复的实板证据到 BUILD_VALIDATION。未做实板验收的发行包应明确标为候选包。
+
+## 独立 GitHub 仓库
+
+完整工程保留原 Gitee 仓库，公开 SDK 在旁边的独立目录管理，禁止把完整工程的 Git 历史推送至 SDK 仓库。`sdk/` 只是发行模板，不能直接作为 SDK 仓库。
+
+```sh
+# 首次若远端已有内容，先 clone；空远端可由 sdk-sync 初始化 main
+git clone git@github.com:OrvynAI/tinySpec.git ../tinyspec-sdk
+make sdk-sync SDK_REPO=../tinyspec-sdk
+```
+
+`SDK_REPO` 必须在完整工程之外。同步前要求目标仓库干净且 origin 匹配；构建、导出和哈希验证通过后，只删除上一版清单拥有的过期文件，保留 `.git` 和其他仓库文件。导出文件与仓库自有文件冲突时停止。脚本不自动提交、打 tag、推送或连接设备。若同步后需要再次运行，先提交或移走目标目录的未提交修改。
+
+发布前在独立目录执行 `make verify`，并用 sdk.json 要求的编译器构建 hello 和 minimal。检查 `git diff` 和 Runtime/App 实际版本后提交，使用包含 Runtime/API/App 版本的 tag；发行压缩包可上传 GitHub Releases。SDK 自有代码许可见根目录 LICENSE，混合资源许可范围见 sdk/LICENSING.md。
+
+仅调整导出/同步工具不涨 Runtime 号；若 Runtime 实现有新改动，仍按完整工程发布约定递增，重复构建同一发布不重复涨号。源码构建验证不代表实板已安装或验收。

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tinyspec-host"
+version = "0.1.0"
+description = "tinySpec host clients for BLE acquisition, Wi-Fi control, and USB/IAP management"
+requires-python = ">=3.10"
+license = {file = "sdk/LICENSE"}
+dependencies = ["pyserial>=3.5", "pyelftools>=0.32"]
+
+[project.optional-dependencies]
+ble = ["bleak>=0.22"]
+
+[project.scripts]
+tinyspec = "tinyspec_host.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "tools"}
+
+[tool.setuptools.packages.find]
+where = ["tools"]
+include = ["tinyspec_host*"]
+
+[tool.setuptools.package-data]
+tinyspec_host = ["target.json"]
