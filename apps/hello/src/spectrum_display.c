@@ -24,8 +24,6 @@
 static void plant_init(const RuntimeApi *);
 static void plant_draw(const RuntimeApi *);
 static void plant_record_browse(const RuntimeApi *);
-static void plant_record_stop(void);
-static int plant_recording;
 static int ready;
 static int display_page;
 static int show_f5;
@@ -62,7 +60,6 @@ static int hold_collecting,hold_window_ready,hold_marker_visible;
 
 void spectrum_hold_cancel(void)
 {
- if(display_page==8)plant_record_stop();
  if(hold_collecting)held=0;
  hold_collecting=hold_window_ready=0;
  hold_marker_visible=1;
@@ -2101,60 +2098,19 @@ static int plant_seen,plant_painted,plant_uv_seen;
 static uint32_t plant_uv_value;
 static uint32_t plant_metrics[9];
 
-/* Integrate minute samples and retain roughly three hours of five-minute
- * checkpoints in the App RAM budget. */
-#define PLANT_LOG_INTERVAL_MS 60000U
-#define PLANT_LOG_CAPACITY 36U
+/* The Runtime owns persistent PPFD samples and integration. Keep only the
+ * latest history window in App RAM for browsing after wake. */
+#define PLANT_LOG_CAPACITY RECORDER_PLANT_HISTORY
 typedef struct {
- uint32_t elapsed_ms,ppfd_milli,dose_micro;
+ uint32_t elapsed_s,ppfd_milli;
+ uint64_t dose_micro;
 } PlantLogSample;
 static PlantLogSample plant_log[PLANT_LOG_CAPACITY];
-static unsigned plant_log_next,plant_log_count,plant_log_back;
-static uint32_t plant_log_started,plant_log_stamp,plant_log_model,plant_log_calibration,plant_log_ppfd;
-static uint64_t plant_log_integral;
-static int plant_log_adjacent,plant_log_dirty;
-
-int spectrum_display_plant_recording(void) {return plant_recording;}
-
-static void plant_record_checkpoint(uint32_t elapsed,uint32_t ppfd)
-{
- plant_log[plant_log_next]=(PlantLogSample){
-  elapsed,ppfd,(uint32_t)spectrum_div(plant_log_integral,2000000U)
- };
- plant_log_next=(plant_log_next+1)%PLANT_LOG_CAPACITY;
- if(plant_log_count<PLANT_LOG_CAPACITY)plant_log_count++;
-}
-
-static void plant_record_stop(void)
-{
- if(!plant_recording)return;
- plant_recording=0;
- unsigned i=(plant_log_next+PLANT_LOG_CAPACITY-1)%PLANT_LOG_CAPACITY;
- uint32_t elapsed=plant_log_stamp-plant_log_started;
- if(plant_log_count && elapsed!=plant_log[i].elapsed_ms)
-  plant_record_checkpoint(elapsed,plant_log_ppfd);
- plant_log_dirty=1;
-}
-
-void spectrum_display_plant_record_toggle(const RuntimeApi *a)
-{
- if(display_page!=8 || a->version<0x10021 ||
-    a->size<offsetof(RuntimeApi,plant_cached)+sizeof(a->plant_cached) || !a->plant_cached)return;
- if(plant_recording)plant_record_stop();
- else {
-  plant_log_next=plant_log_count=0;
-  plant_log_integral=0;
-  plant_log_stamp=plant_log_ppfd=0;
-  plant_log_adjacent=0;
-  plant_log_started=a->millis();
-  plant_recording=1;
- }
- spectrum_display_show(a,8);
-}
+static unsigned plant_log_count,plant_log_back;
+static int plant_log_dirty;
 
 static void plant_record_browse(const RuntimeApi *a)
 {
- if(plant_recording)return;
  if(!plant_log_count) {
   held=!held;
   (void)text(a,100,3,held?"HOLD":"    ",0xffe0);
@@ -2166,30 +2122,6 @@ static void plant_record_browse(const RuntimeApi *a)
  }
 }
 
-static void plant_record_sample(const RuntimePlant *frame,uint32_t now)
-{
- uint32_t stamp=frame->spectrum.timestamp_ms;
- if(!(frame->valid&RUNTIME_PLANT_ABSOLUTE) || now-stamp>5000U ||
-    (!plant_log_count && (int32_t)(stamp-plant_log_started)<0)) {
-  plant_log_adjacent=0;
-  return;
- }
- unsigned previous_index=(plant_log_next+PLANT_LOG_CAPACITY-1)%PLANT_LOG_CAPACITY;
- const PlantLogSample *previous=&plant_log[previous_index];
- uint32_t delta=stamp-plant_log_stamp;
- if(plant_log_count && delta<PLANT_LOG_INTERVAL_MS)return;
- if(plant_log_count && plant_log_adjacent && delta<=2*PLANT_LOG_INTERVAL_MS &&
-    plant_log_model==frame->spectrum.model_id && plant_log_calibration==frame->spectrum.calibration_id)
-  plant_log_integral+=((uint64_t)plant_log_ppfd+frame->ppfd_milli)*delta;
- uint32_t elapsed=stamp-plant_log_started;
- if(!plant_log_count || elapsed-previous->elapsed_ms>=5*PLANT_LOG_INTERVAL_MS)
-  plant_record_checkpoint(elapsed,frame->ppfd_milli);
- plant_log_ppfd=frame->ppfd_milli;
- plant_log_stamp=stamp;
- plant_log_model=frame->spectrum.model_id;
- plant_log_calibration=frame->spectrum.calibration_id;
- plant_log_adjacent=plant_log_dirty=1;
-}
 static void plant_num(char *s,uint32_t v,unsigned decimals)
 {
  if(v==UINT32_MAX){s[0]='-';s[1]='-';s[2]=0;return;}
@@ -2200,16 +2132,25 @@ static void plant_num(char *s,uint32_t v,unsigned decimals)
  while(base>1){base/=10;s[j++]=(char)('0'+v/base%10);}s[j]=0;
 }
 
-static void plant_dose_text(char *out,uint32_t dose)
+static char *plant_number64(char *out,uint64_t n)
 {
- out=number(out,dose/1000000U);
+ char digits[20];unsigned count=0;
+ do {uint64_t q=spectrum_div(n,10);digits[count++]=(char)('0'+n-q*10);n=q;}while(n);
+ while(count)*out++=digits[--count];
+ return out;
+}
+static void plant_dose_text(char *out,uint64_t dose)
+{
+ uint64_t whole=spectrum_div(dose,1000000U);
+ out=plant_number64(out,whole);
+ uint32_t fraction=(uint32_t)(dose-whole*1000000U);
  *out++='.';
- for(uint32_t scale=100000;scale;scale/=10)*out++=(char)('0'+dose/scale%10);
+ for(uint32_t scale=100000;scale;scale/=10)*out++=(char)('0'+fraction/scale%10);
  *out=0;
 }
 
 static void plant_record_report(const RuntimeApi *a,const char *kind,unsigned position,
-                                uint32_t stamp,uint32_t ppfd,uint32_t dose)
+                                const PlantLogSample *sample)
 {
  if(!a->log)return;
  char line[100],*out=line;
@@ -2217,21 +2158,20 @@ static void plant_record_report(const RuntimeApi *a,const char *kind,unsigned po
  while(*prefix)*out++=*prefix++;
  while(*kind)*out++=*kind++;
  *out++=' ';out=number(out,position);
- *out++=' ';out=number(out,stamp);
- *out++=' ';out=number(out,ppfd);
- *out++=' ';out=number(out,dose);
+ *out++=' ';out=plant_number64(out,(uint64_t)sample->elapsed_s*1000U);
+ *out++=' ';out=number(out,sample->ppfd_milli);
+ *out++=' ';out=plant_number64(out,sample->dose_micro);
  a->log(line,(uint32_t)(out-line));
 }
 
 static int plant_record_status(const RuntimeApi *a)
 {
  if(!plant_log_dirty)return 0;
- char value[16];
+ char value[32];
  if(plant_log_back) {
-  unsigned i=(plant_log_next+PLANT_LOG_CAPACITY-plant_log_back)%PLANT_LOG_CAPACITY;
-  const PlantLogSample *sample=&plant_log[i];
+  const PlantLogSample *sample=&plant_log[plant_log_back-1];
   char label[32]="LOG -",*out=number(label+5,plant_log_back);
-  *out++=' ';*out++='+';out=number(out,sample->elapsed_ms/60000U);
+  *out++=' ';*out++='+';out=number(out,sample->elapsed_s/60U);
   *out++='m';*out=0;
   RuntimeDisplayDraw clear={.op=DISPLAY_FILL_RECT,.x=0,.y=0,.color=0,.data.rect={320,170}};
   if(a->display_draw(&clear,sizeof(clear)) ||
@@ -2242,23 +2182,42 @@ static int plant_record_status(const RuntimeApi *a)
   if(ui_field(a,16,60,value,0xa7f3,24,220))return 1;
   plant_dose_text(value,sample->dose_micro);
   if(ui_field(a,16,120,value,0xa7f3,24,220))return 1;
-  plant_record_report(a,"history",plant_log_back,sample->elapsed_ms,sample->ppfd_milli,sample->dose_micro);
- } else if(plant_recording || plant_log_count) {
-  uint32_t dose=(uint32_t)spectrum_div(plant_log_integral,2000000U);
-  plant_dose_text(value,dose);
-  if(ui_field(a,134,3,plant_recording?"DLI REC":"DLI SUM",0x9cf3,12,75))return 1;
+  plant_record_report(a,"history",plant_log_back,sample);
+ } else if(plant_log_count) {
+  plant_dose_text(value,plant_log[0].dose_micro);
+  if(ui_field(a,134,3,"DLI SUM",0x9cf3,12,75))return 1;
   int drawn=ui_field(a,134,17,value,0xa7f3,16,75);
   if(drawn==DISPLAY_INVALID)drawn=ui_field(a,134,17,value,0xa7f3,12,75);
   if(drawn)return 1;
-  plant_record_report(a,plant_recording?"record":"stopped",plant_log_count,plant_log_stamp,plant_log_ppfd,dose);
+  plant_record_report(a,"stopped",plant_log_count,&plant_log[0]);
  }
  plant_log_dirty=0;
  return 0;
 }
 
 /* Keep metric titles left of x232: radio status owns x232..266/y4..20. */
+static void plant_load_flash(const RuntimeApi *a)
+{
+ if(a->version<0x10036 || !a->recorder_control)return;
+ RuntimeRecorderRequest request={.op=RECORDER_PLANT_LATEST};
+ RuntimeRecorderResponse response;
+ plant_log_count=0;
+ while(!a->should_stop()) {
+  if(a->recorder_control(&request,sizeof(request),&response,sizeof(response)))break;
+  for(unsigned i=0;i<response.read_count && plant_log_count<PLANT_LOG_CAPACITY;i++) {
+   RuntimePlantRecord row;
+   /* The persistent history response is newest first. */
+   __builtin_memcpy(&row,&response.read_records[i],sizeof(row));
+   uint64_t dose=((uint64_t)row.dose_micro_hi<<32)|row.dose_micro_lo;
+   plant_log[plant_log_count++]=(PlantLogSample){row.elapsed_s,row.ppfd_milli,dose};
+  }
+  if(response.done || plant_log_count==PLANT_LOG_CAPACITY || response.next_row<=request.row)break;
+  request.row=response.next_row;
+ }
+}
 static void plant_init(const RuntimeApi *a)
 {
+ plant_load_flash(a);
  plant_seen=plant_painted=plant_uv_seen=0;plant_log_back=0;plant_log_dirty=1;plant_stamp=plant_hash=0;plant_uv_value=UINT32_MAX;
  for(unsigned i=0;i<9;i++)plant_metrics[i]=UINT32_MAX;
  (void)text(a,16,3,"PPFD",0x9cf3);(void)text(a,134,3,"DLI12",0x9cf3);
@@ -2357,7 +2316,6 @@ static void plant_draw(const RuntimeApi *a)
  if(a->version<0x10021 || a->size<offsetof(RuntimeApi,plant_cached)+sizeof(a->plant_cached) || !a->plant_cached)return;
  int32_t e=a->plant_cached(&next,sizeof(next));if(e==RUNTIME_SENSOR_BUSY)return;
  if(e){next=(RuntimePlant){0};next.spectrum.timestamp_ms=UINT32_MAX;}
- if(plant_recording)plant_record_sample(&next,a->millis());
  if(plant_record_status(a))return;
  if(runtime_has_uv(a) && plant_uv_draw(a))return;
  if(plant_seen && plant_stamp==next.spectrum.timestamp_ms)return;
@@ -2366,7 +2324,7 @@ static void plant_draw(const RuntimeApi *a)
   shape?next.blue_permille:UINT32_MAX,shape?next.green_permille:UINT32_MAX,shape?next.red_permille:UINT32_MAX,
   absolute?next.eppfd_milli:UINT32_MAX,absolute?next.fr_milli:UINT32_MAX,shape?next.rb_milli:UINT32_MAX,(uint32_t)shape};
  char number_buf[16],buf[24];
- for(unsigned k=0;k<2;k++)if((!k || (!plant_recording && !plant_log_count)) &&
+ for(unsigned k=0;k<2;k++)if((!k || !plant_log_count) &&
     (!plant_painted || values[k]!=plant_metrics[k])){
   plant_num(number_buf,values[k],1);
   unsigned x=k?134:16,width=k?70:112;

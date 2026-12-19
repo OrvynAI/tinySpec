@@ -8,9 +8,18 @@
 #define RECORDER_CONFIGURE 1U
 #define RECORDER_RUN 2U
 #define RECORDER_READ 3U
+/* API 1.54: device-side PPFD sessions, fixed one-minute cadence. */
+#define RECORDER_PLANT_RUN 4U
+#define RECORDER_PLANT_READ 5U
+#define RECORDER_PLANT_LATEST 6U
+#define RECORDER_PLANT_INTERVAL 60U
+#define RECORDER_PLANT_HISTORY 36U
 #define RECORDER_BATCH_MAX 8U
 #define RECORDER_INTERVAL_DEFAULT 30U
-/* RUN blocks cooperatively until key/VBUS/STOP/error. Timer wakes never init LCD.
+/* RUN and PLANT_RUN block cooperatively until key/VBUS/STOP/error. Timer wakes never init LCD.
+ * PLANT_RUN is also queued via public command 0x82 on battery power.
+ * It measures immediately and then every 60 seconds; each valid row
+ * is committed before sleep. PLANT_READ shares READ cursor semantics.
  * Returns 0 key, 1 VBUS, 2 STOP; negative error. Must close Wi-Fi/BLE first.
  * READ uses batch=chronological sector ordinal, row=byte cursor (0 for first).
  * Follow next_batch/next_row until done; each response contains <=8 frames.
@@ -21,6 +30,15 @@ typedef struct {
 /* Exact on-flash payload: the 18 TCS3448 raw 16-bit slots in sensor order.
  * No per-frame timestamps, gain, battery, errors or LTR390 data. */
 typedef struct { uint16_t channels[18]; } RuntimeRecorderRecord;
+/* PLANT_READ returns the same sized payload as a spectrum row. Its batch
+ * gain_milli is zero and boot_id identifies the PPFD recording session. LATEST returns
+ * the latest session's most recent rows, newest first (row = history offset).
+ * Decode with memcpy; dose is cumulative since session start in micromol/m².
+ * The two 32-bit words avoid alignment changes in the existing wire ABI. */
+typedef struct {
+ uint32_t elapsed_s,ppfd_milli,dose_micro_lo,dose_micro_hi;
+ uint32_t model_id,calibration_id,reserved[3];
+} RuntimePlantRecord;
 /* Shared by consecutive samples with identical interval/exposure/gain.
  * Failed/missed slots break the batch; they never become zero-valued samples. */
 typedef struct {

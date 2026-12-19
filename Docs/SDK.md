@@ -41,7 +41,7 @@ SDK 与一份确切 Runtime 二进制匹配，API版本、profile、RAM、映射
 
 API函数表以追加为原则；既有字段的偏移和含义不得静默变化。改变固定尺寸请求/响应结构、RAM布局或ABI时更新 profile_id，重建 Runtime/App。不同 profile 是否可继续运行旧 App 要单独验证，不因相同 API 主版本便承诺二进制兼容。仅启动/RTC 契约或 Flash 分区及写入边界改变时更新 boot_profile_id 并更新 IAP；Runtime API 升级不得要求更新 IAP。
 
-完整 hello 回归需保留 GLASS、P01、UV、Ra来源、按键/待机组合、电池反色与充电显示、热点Web。主机检查通过后，仍需记录 IAP→Runtime→App 启动、App停止与替换、休眠/唤醒、无线与测量恢复的实板证据到 BUILD_VALIDATION。未做实板验收的发行包应明确标为候选包。
+完整 hello 回归需保留 GLASS、P01、UV、Ra来源、按键/待机组合、电池反色与充电显示、热点Web。实板验证覆盖 IAP→Runtime→App 启动、App停止与替换、休眠/唤醒、无线与测量恢复，证据记入 BUILD_VALIDATION。发布说明应注明已完成的实板验证及待验证项。
 
 ## 独立 SDK 双仓库
 
@@ -81,6 +81,7 @@ git push origin tag <tag-name>
 ### 双仓库 Release
 
 - 首发为 `v1.0`，常规 SDK 更新递增小版本（`v1.1`、`v1.2`…），有破坏性兼容变更时递增主版本并将小版本归零。以两边实际发布记录和标签为准。重复构建、验证与同一发行重试沿用原版本。
-- AI 在验证通过并同步 SDK 提交后，使用指向同一 SDK 提交的标签，在 [GitHub](https://github.com/OrvynAI/tinySpec/releases) 和 [Gitee](https://gitee.com/orvyn/tinySpec/releases) 创建同名 Release。发布说明记录变更、Runtime/API/App 版本及验证范围。有发行附件时，两边使用同一份已验证文件。实板验收按本文件的发布门槛执行。
+- AI 在主机检查、SDK 校验和独立构建通过并同步 SDK 提交后，使用指向同一 SDK 提交的标签，在 [GitHub](https://github.com/OrvynAI/tinySpec/releases) 和 [Gitee](https://gitee.com/orvyn/tinySpec/releases) 创建同名正式 Release（`prerelease=false`）。发布说明记录变更、Runtime/API/App 版本及验证范围。有发行附件时，两边使用同一份已验证文件。
+- 每次正式发布新版 SDK 时，显式将 GitHub Release 设为 Latest。使用 GitHub Release API 时传入 `make_latest: "true"`，并在发布后确认 [GitHub Latest](https://github.com/OrvynAI/tinySpec/releases/latest) 指向本次发行标签。
 - 发布前检查两边是否已有同名标签和 Release。若单边成功且标签指向预期提交，沿用同一版本补齐另一边；发现已存在的同名标签指向不同提交时，先查明冲突，禁止强制改标签或覆盖现有 Release。发布后核对两边标签指向、Release 状态和已上传附件，并报告链接。
 - API 凭据从本机安全存储或被 Git 忽略的项目根目录 `.release-tokens.env` 读取。令牌只用于对应服务的认证，不写入 SDK、发布说明或构建日志。

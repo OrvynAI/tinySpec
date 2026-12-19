@@ -3,7 +3,7 @@
   "profile": {
     "target": "esp32c3",
     "board": "tinyspec-c3",
-    "profile_id": 1414742902,
+    "profile_id": 1414742903,
     "idf_commit": "fff9895c82d744c7237be8847347bdd1b07c6643",
     "flash_size": 4194304,
     "mmu_page": 65536,
@@ -20,7 +20,7 @@
     "stack_min": 4096,
     "stack_default": 12288,
     "stack_max": 16384,
-    "api_version": 65589,
+    "api_version": 65590,
     "flash_mode": "dio",
     "flash_frequency": "40m",
     "compiler_version": "15.2.0",
@@ -56,10 +56,10 @@
     "calibration_address": 61440,
     "calibration_size": 4096
   },
-  "ram_base": 1070226608,
+  "ram_base": 1070227904,
   "arch": "rv32imc_zicsr_zifencei",
   "abi": "ilp32",
-  "runtime_sha256": "4c40fd91aabb3ec61f69aa119f44cd02c91702e2e9fd0b3a2bdf7fd7d03fc13d",
+  "runtime_sha256": "a6c3100e136354aec2367676486fad3defbc7176e24508574a5d743d9699647e",
   "official_app": "hello",
-  "official_app_version": 149
+  "official_app_version": 150
 }

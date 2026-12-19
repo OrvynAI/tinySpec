@@ -1,7 +1,7 @@
 {
   "target": "esp32c3",
   "board": "tinyspec-c3",
-  "profile_id": 1414742902,
+  "profile_id": 1414742903,
   "idf_commit": "fff9895c82d744c7237be8847347bdd1b07c6643",
   "flash_size": 4194304,
   "mmu_page": 65536,
@@ -18,7 +18,7 @@
   "stack_min": 4096,
   "stack_default": 12288,
   "stack_max": 16384,
-  "api_version": 65589,
+  "api_version": 65590,
   "flash_mode": "dio",
   "flash_frequency": "40m",
   "compiler_version": "15.2.0",

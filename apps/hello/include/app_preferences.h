@@ -67,22 +67,8 @@ static inline unsigned app_start_page(const RuntimeApi *api,const RuntimeSetting
 static inline void app_page_order(const RuntimeSettings *s,int32_t ir,int32_t layout,
                                  unsigned order[SETTINGS_ALL_PAGE_COUNT])
 {
- unsigned base[SETTINGS_PAGE_COUNT+1],count=0,glass=0;
- unsigned ir_slot=ir>=0?(unsigned)ir/2:IR_PAGE_DEFAULT/2;
- for(unsigned slot=0;slot<=SETTINGS_PAGE_COUNT;slot++){
-  if(slot==ir_slot)base[count++]=APP_PAGE_IR;
-  if(slot==SETTINGS_PAGE_COUNT)break;
-  if(s->page_order[slot]==9)glass=count;
-  base[count++]=s->page_order[slot];
- }
- unsigned blue=glass+1,flash=glass+2;
- if(layout>0 && (layout&255)){
-  blue=(layout&15)-1;
-  flash=((layout>>4)&15)-1;
- }
- unsigned base_slot=0;
- for(unsigned slot=0;slot<SETTINGS_ALL_PAGE_COUNT;slot++)
-  order[slot]=slot==blue?APP_PAGE_BLUE_LIGHT:slot==flash?APP_PAGE_FLASH:base[base_slot++];
+ runtime_settings_page_order(s,ir>=0?(unsigned)ir/2:IR_PAGE_DEFAULT/2,
+                             layout>0?(uint32_t)layout:0,order);
 }
 static inline unsigned app_next_page(const RuntimeApi *api,const RuntimeSettings *s,unsigned page)
 {

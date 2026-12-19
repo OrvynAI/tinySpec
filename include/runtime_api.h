@@ -14,7 +14,7 @@
  * Log borrows bytes only for the call; USB delivery is best-effort and
  * a full Runtime queue drops logs without blocking the App. Apps must release all resources before return. */
 #include "runtime_ir.h"
-#define RUNTIME_API_VERSION 0x00010035U
+#define RUNTIME_API_VERSION 0x00010036U
 #define RUNTIME_CAP_DISPLAY 1U
 #define RUNTIME_CAP_BOARD 2U
 #define RUNTIME_CAP_SPECTRAL 4U
@@ -190,8 +190,10 @@ static inline uint32_t sensor_need_kind(uint32_t kind)
 #define RUNTIME_COMMAND_LIVE 0x8aU
 #define RUNTIME_COMMAND_FACTORY_CALIBRATION 0x8bU
 #define RUNTIME_COMMAND_RTC 0x8cU
+#define RUNTIME_COMMAND_PAGE_ORDER 0x8dU
 #define RUNTIME_REMOTE_RECORDER_START 4U
 #define RUNTIME_REMOTE_STA_CONNECT 5U
+#define RUNTIME_REMOTE_PLANT_RECORDER_START 6U
 
 /* Boot capability only. No I2C, and independent of transient sample errors. */
 static inline int runtime_has_uv(const RuntimeApi *api)

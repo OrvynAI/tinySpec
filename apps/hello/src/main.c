@@ -170,7 +170,7 @@ int app_main(const RuntimeApi *api)
 {
  static const char ok[] = "tinySpec hello: data/bss OK";
  static const char bad[] = "tinySpec hello: data/bss FAILED";
- int ble_recording=0;
+ int ble_recording=0,plant_recording=0;
  if (!self_check()) { api->log(bad, sizeof(bad)-1); return 1; }
  api->log(ok, sizeof(ok)-1);
  int has_sleep_state=api->version>=0x10010 &&
@@ -226,6 +226,12 @@ int app_main(const RuntimeApi *api)
    const unsigned requested=api->take_remote_key(remote_ready);
    if(requested==RUNTIME_REMOTE_RECORDER_START && recorder_start_check(api)==0)goto start_recording;
    if(requested==RUNTIME_REMOTE_RECORDER_START)continue;
+   if(requested==RUNTIME_REMOTE_PLANT_RECORDER_START) {
+    if(api->plant_cached && (api->capabilities&RUNTIME_CAP_SPECTRAL) && recorder_start_check(api)==0) {
+     plant_recording=1;ble_recording=0;goto start_recording;
+    }
+    continue;
+   }
    if(requested==RUNTIME_REMOTE_STA_CONNECT) {
     if(screen_off)auto_backlight_screen_on(api);
     if(charging_view)charging_dismissed=1;
@@ -261,8 +267,9 @@ int app_main(const RuntimeApi *api)
     * already decoded USB/BLE/Wi-Fi gesture as a single App action. */
    if(page==8 && !key_down && !charging_view && !screen_off &&
       (requested==RUNTIME_REMOTE_KEY_CLICK || requested==RUNTIME_REMOTE_KEY_DOUBLE_CLICK)) {
-    if(requested==RUNTIME_REMOTE_KEY_DOUBLE_CLICK)spectrum_display_plant_record_toggle(api);
-    else spectrum_display_toggle_hold(api);
+    if(requested==RUNTIME_REMOTE_KEY_DOUBLE_CLICK) {
+     if(api->version>=0x10036 && api->recorder_control){plant_recording=1;goto start_recording;}
+    } else spectrum_display_toggle_hold(api);
     last_activity=sampled_at;
     continue;
    }
@@ -309,7 +316,7 @@ int app_main(const RuntimeApi *api)
   /* A page-switch press still belongs to navigation until the key is released. */
   if(!screen_off && !charging_dismissed && powered && (power.flags&RUNTIME_POWER_CHARGING) &&
      page!=3 && page!=6 && page!=APP_PAGE_FLASH && page!=APP_PAGE_IR && !ble_console_connected() && !wifi_setup_is_active(api) &&
-     !spectrum_display_is_held() && !spectrum_display_plant_recording() && api->display_draw && (api->capabilities&RUNTIME_CAP_DISPLAY) &&
+     !spectrum_display_is_held() && api->display_draw && (api->capabilities&RUNTIME_CAP_DISPLAY) &&
      !key_down) {
    charging_view=charging_first=1;holding=long_press=pending_click=combo=double_click=recent_click=0;
    focus_page(api,0);last_activity=sampled_at;goto poll_services;
@@ -379,7 +386,7 @@ int app_main(const RuntimeApi *api)
      } else if(page==9 || page==APP_PAGE_FLASH || page==APP_PAGE_BLUE_LIGHT) {
       spectrum_display_glass_reference(api);
      } else if(page==8) {
-      spectrum_display_plant_record_toggle(api);
+      if(api->version>=0x10036 && api->recorder_control){plant_recording=1;goto start_recording;}
      } else if(page==0 && spectrum_display_is_held()) {
       if(preferences.double_click_record && api->recorder_control){ble_recording=0;goto start_recording;}
      } else {
@@ -404,7 +411,7 @@ int app_main(const RuntimeApi *api)
    if(page==3 || page==6)switch_connection_tab(api,&page);
    else spectrum_display_toggle_hold(api);
   }
-  if(wifi_setup_is_active(api) || ble_console_connected() || page==APP_PAGE_FLASH || spectrum_display_plant_recording())last_activity=sampled_at;
+  if(wifi_setup_is_active(api) || ble_console_connected() || page==APP_PAGE_FLASH)last_activity=sampled_at;
   if(preferences.idle_timeout_s && (uint32_t)(sampled_at-last_activity)>=preferences.idle_timeout_s*1000U) {
 idle_standby:
    if(has_remote_key)(void)api->take_remote_key(0);
@@ -444,10 +451,17 @@ poll_services:
 start_recording:
    if(has_remote_key)(void)api->take_remote_key(0);
    spectrum_hold_cancel();wifi_setup_suspend(api);ble_console_shutdown(api);
-   RuntimeRecorderRequest request={.op=RECORDER_RUN};RuntimeRecorderResponse response={0};
+   RuntimeRecorderRequest request={.op=plant_recording?RECORDER_PLANT_RUN:RECORDER_RUN};RuntimeRecorderResponse response={0};
    int32_t result=api->recorder_control(&request,sizeof(request),&response,sizeof(response));
    if(result<0) {static const char error[]="low-power recording failed";api->log(error,sizeof(error)-1);}
    if(api->should_stop())break;
+   if(plant_recording) {
+    plant_recording=0;page=8;screen_off=0;holding=long_press=pending_click=combo=double_click=recent_click=0;
+    focus_page(api,page);wifi_setup_init(api);spectrum_display_show(api,page);
+    auto_backlight_init(api);last_activity=api->millis();
+    while(api->key_pressed() && !api->should_stop())api->sleep_ms(20);
+    continue;
+   }
    if(ble_recording) {
     page=6;screen_off=0;holding=long_press=pending_click=combo=double_click=recent_click=0;
     focus_page(api,page);wifi_setup_init(api);enter_connection_page(api,page);

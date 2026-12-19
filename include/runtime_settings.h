@@ -51,6 +51,23 @@ static inline RuntimeSettings runtime_settings_default(void)
   .boot_confirm=1,.idle_timeout_s=300,.start_page=8,.double_click_record=1,.hold_window_ms=3000,
   .page_order={0,9,8,7,5,1,4,2,3,6}};
 }
+/* Expand the persisted legacy order, IR slot and analysis-page slots. */
+static inline void runtime_settings_page_order(const RuntimeSettings *s,unsigned ir_slot,uint32_t layout,
+                                                unsigned order[SETTINGS_ALL_PAGE_COUNT])
+{
+ unsigned base[SETTINGS_PAGE_COUNT+1],count=0,glass=0;
+ for(unsigned i=0;i<=SETTINGS_PAGE_COUNT;i++){
+  if(i==ir_slot)base[count++]=12;
+  if(i==SETTINGS_PAGE_COUNT)break;
+  if(s->page_order[i]==9)glass=count;
+  base[count++]=s->page_order[i];
+ }
+ unsigned blue=glass+1,flash=glass+2;
+ if(layout&255){blue=(layout&15)-1;flash=((layout>>4)&15)-1;}
+ unsigned slot=0;
+ for(unsigned i=0;i<SETTINGS_ALL_PAGE_COUNT;i++)
+  order[i]=i==blue?10:i==flash?11:base[slot++];
+}
 /* Preserve the original adjacency when migrating from an eight-page order. */
 static inline void runtime_settings_expand_page_order(RuntimeSettings *s)
 {
