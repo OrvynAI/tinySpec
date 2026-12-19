@@ -6,7 +6,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import (HTTPRedirectHandler, ProxyHandler, Request, build_opener)
 from .common import (InvalidResponse, TinySpecError, TransportError, UnsupportedOperation,
-                     kind_number, sensor_record, timeout_value, uint, stream_options, sample_key)
+                     command_request, command_result, kind_number, sensor_record, timeout_value, uint, stream_options, sample_key)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -15,7 +15,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 class WifiClient:
     transport = 'wifi'
-    capabilities = ('read', 'stream', 'live', 'info', 'settings', 'network_scan',
+    capabilities = ('command', 'read', 'stream', 'live', 'info', 'settings', 'network_scan',
                     'network_connect', 'recorder_status', 'recorder_read', 'recorder_config', 'recorder_start')
 
     def __init__(self, host='192.168.4.1', timeout=5, retries=1):
@@ -51,6 +51,29 @@ class WifiClient:
                 if post or attempt == self.retries:
                     detail = '; command outcome is unknown; query status before retrying' if post else ''
                     raise TransportError('Device HTTP request failed'+detail) from error
+
+    def command(self, op, payload=b''):
+        request = Request(self.base + '/api/query', data=command_request(op, payload),
+                          headers={'Content-Type': 'application/octet-stream', 'Connection': 'close'})
+        try:
+            with self.opener.open(request, timeout=self.timeout) as response:
+                raw = response.read(969)
+        except (URLError, TimeoutError, OSError) as error:
+            raise TransportError('Device command failed; query state before retrying') from error
+        if len(raw) < 4 or len(raw) > 968 or raw[:2] != bytes([3, op]) or raw[3]:
+            raise InvalidResponse('Invalid device command response')
+        return command_result(op, raw[2], raw[4:])
+
+    def update_exchange(self, packet):
+        parsed = urlsplit(self.base)
+        host = f'[{parsed.hostname}]' if ':' in parsed.hostname else parsed.hostname
+        request = Request(f'http://{host}:8080/command', data=packet,
+                          headers={'Content-Type': 'application/octet-stream'})
+        try:
+            with self.opener.open(request, timeout=self.timeout) as response:
+                return response.read(245)
+        except (URLError, TimeoutError, OSError) as error:
+            raise TransportError('Update request failed; outcome is unknown') from error
 
     def info(self): return self._request('/api/status')
 
@@ -93,10 +116,11 @@ class WifiClient:
         if not isinstance(changes, dict): raise ValueError('settings must be a JSON object')
         bounds = dict(battery_percent=(0,1), blue_percent=(0,1), backlight_auto=(0,1), manual_permille=(10,1000),
                       idle_timeout_s=(0,3600), start_page=(0,8), double_click_record=(0,1),
-                      hold_window_ms=(500,10000), ra_source=(0,1), language=(0,1))
+                      hold_window_ms=(500,10000), ra_source=(0,1), language=(0,1),
+                      show_chromaticity=(0,1), show_debug=(0,1), hidden_pages=(0,945), boot_confirm=(0,1))
         if set(changes) - (set(bounds) | {'page_order'}): raise ValueError('Unknown device setting')
         current = self.settings()
-        required = set(bounds) - {'ra_source','language'}
+        required = set(bounds) - {'ra_source','language','show_chromaticity','show_debug','hidden_pages','boot_confirm'}
         if not required <= current.keys(): raise InvalidResponse('Incomplete device settings')
         values = {key:current[key] for key in bounds if key in current}
         values['page_order'] = current.get('page_order')
@@ -107,10 +131,12 @@ class WifiClient:
             value = values[key]
             if type(value) is not int or not lo <= value <= hi: raise ValueError(f'Invalid setting: {key}')
             if key == 'idle_timeout_s' and 0 < value < 30: raise ValueError('idle_timeout_s must be 0 or 30..3600')
+            if key == 'hidden_pages' and value & ~945: raise ValueError('Invalid measurement page mask')
             form[key] = value
         order = values['page_order']
-        if not isinstance(order, list) or len(order) != 8 or any(type(v) is not int for v in order) or set(order) != set(range(8)):
-            raise ValueError('page_order must be a permutation of 0..7')
+        page_count = 10 if current.get('version', 0) >= 6 else 8
+        if not isinstance(order, list) or len(order) != page_count or any(type(v) is not int for v in order) or set(order) != set(range(page_count)):
+            raise ValueError(f'page_order must be a permutation of 0..{page_count - 1}')
         form.update((f'page_{i}', value) for i, value in enumerate(order))
         return self._request('/api/settings', form, post=True)
 

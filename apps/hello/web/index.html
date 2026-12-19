@@ -12,7 +12,7 @@
 <div class="page-heading"><div><p class="eyebrow">LIVE / MEASUREMENT</p><h1 id="live-title">看看此刻的光</h1><p class="muted">设备缓存每秒读取；显示估算值与原始测量状态。</p></div><span class="badge" id="freshness" role="status">等待第一帧</span></div>
 <div class="metrics" id="metrics"><article class="metric"><span>照度</span><strong id="lux">—</strong><small id="lux-source">lx</small></article><article class="metric"><span>相关色温</span><strong id="cct">—</strong><small id="cct-source">K · 未标定估算</small></article><article class="metric"><span>显色指数 Ra</span><strong id="cri">—</strong><small id="cri-source">实验光谱估计</small></article><article class="metric"><span>色度 x / y</span><strong id="xy" class="compact">—</strong><small>CIE 1931 · 2°</small></article><article class="metric" id="uv-metric" hidden><span>紫外通道</span><strong id="uv">—</strong><small>原始计数 · 不是 UV 指数</small></article><article class="metric"><span>电池电量</span><strong id="battery">—</strong><small>电量百分比 · 与设备一致</small></article></div>
 <div class="aux-readings"><span id="als-metric" hidden>环境光原始计数 <strong id="als-raw">—</strong></span><span>频闪 <strong id="fd-raw">—</strong> <small>FIFO 主频估算；旧固件 100 / 120 Hz</small></span></div>
-<section class="card chart-card"><div class="card-heading"><div><h2>相对光谱</h2><p class="muted small">与设备同源光谱 · 380–780 nm</p></div><span class="badge subtle" id="sample-state">等待采样</span></div><label>曲线<select id="spectrum-mode"><option value="calibrated">标定相对光谱</option><option value="raw">原始通道</option></select></label><label><input type="checkbox" id="spectrum-f5" disabled>显示原始 F5（546 nm）</label><canvas id="spectrum" width="900" height="280" role="img" aria-label="实时光谱，原始通道数据见下方明细"></canvas><div class="chart-axis"><span id="spectrum-left">380 nm</span><span id="spectrum-right">780 nm</span></div><details><summary>查看原始通道与采样状态</summary><p class="muted small" id="frame-details">暂无数据</p><div class="raw-grid" id="raw-channels"></div></details></section>
+<section class="card chart-card"><div class="card-heading"><div><h2>相对光谱</h2><p class="muted small" id="spectrum-range">与设备同源光谱 · 380–780 nm</p></div><span class="badge subtle" id="sample-state">等待采样</span></div><label>曲线<select id="spectrum-mode"><option value="calibrated">标定相对光谱</option><option value="raw">原始通道</option></select></label><label><input type="checkbox" id="spectrum-f5" disabled>显示原始 F5（546 nm）</label><label class="toggle"><input type="checkbox" id="spectrum-show-peak" autocomplete="off">显示峰值波长</label><canvas id="spectrum" width="900" height="280" role="img" aria-label="实时光谱，原始通道数据见下方明细"></canvas><div class="chart-axis"><span id="spectrum-left">380 nm</span><span id="spectrum-peak" hidden><span>峰值波长</span> <span id="spectrum-peak-value"></span></span><span id="spectrum-right">780 nm</span></div><div class="actions"><button type="button" id="spectrum-export" class="secondary" disabled>导出光谱图片（PNG）</button><span id="spectrum-export-status" class="muted small" role="status"></span></div><p class="muted small">非专业测量仪器，数据仅供参考。</p><details><summary>查看原始通道与采样状态</summary><p class="muted small" id="frame-details">暂无数据</p><div class="raw-grid" id="raw-channels"></div></details></section>
 
 <section id="ultraviolet" class="uv-view" aria-labelledby="uv-title" hidden>
 <div class="page-heading"><h2 id="uv-title">紫外线</h2><span class="badge" id="uv-status" role="status">等待数据</span></div>
@@ -24,25 +24,56 @@
 </article>
 <dl class="uv-details card"><div><dt>原始计数</dt><dd id="uv-count">—</dd></div><div><dt>自动增益</dt><dd id="uv-gain">—</dd></div><div><dt>积分时间</dt><dd id="uv-time">—</dd></div></dl>
 </section>
-<section class="card recording-card"><div><h2>把这束光留住</h2><p class="muted small">记录保存在当前手机浏览器。页面需保持打开并连接设备。</p></div><div class="record-fields"><label for="record-label">测量名称<input id="record-label" maxlength="60" placeholder="例如：书桌台灯 / 窗边日光"></label><label for="interval">记录间隔<select id="interval"><option value="1000">1 秒</option><option value="2000">2 秒</option><option value="5000">5 秒</option><option value="10000">10 秒</option><option value="60000">60 秒</option></select></label></div><div class="actions"><button id="record" class="primary" disabled>开始记录</button><button id="snapshot" class="secondary" disabled>保存当前读数</button><span id="record-state" class="muted small" role="status" aria-live="polite">正在准备本地存储…</span></div><p class="muted small">连续记录最多 10,000 帧；断线或旧帧不会写成新数据。刷新、关闭页面或设备待机会中断记录。</p></section>
+<section class="card recording-card"><div><h2>把这束光留住</h2><p class="muted small">记录保存在当前手机浏览器。页面需保持打开并连接设备。</p></div><p>PPFD <strong id="plant-ppfd">—</strong> µmol/m²/s · <span>累计 DLI</span> <strong id="plant-dose">—</strong> mol/m²</p><div class="record-fields"><label for="record-mode">记录类型<select id="record-mode"><option value="spectrum">光谱</option><option value="plant">PPFD</option></select></label><label for="record-label">测量名称<input id="record-label" maxlength="60" placeholder="例如：书桌台灯 / 窗边日光"></label><label for="interval">记录间隔<select id="interval"><option value="1000">1 秒</option><option value="2000">2 秒</option><option value="5000">5 秒</option><option value="10000">10 秒</option><option value="60000">60 秒</option></select></label></div><div class="actions"><button id="record" class="primary" disabled>开始记录</button><button id="snapshot" class="secondary" disabled>保存当前读数</button><span id="record-state" class="muted small" role="status" aria-live="polite">正在准备本地存储…</span></div><p class="muted small">连续记录最多 10,000 帧；断线或旧帧不会写成新数据。刷新、关闭页面或设备待机会中断记录。</p></section>
 </section>
 <section id="settings" class="view" aria-labelledby="settings-title" hidden>
 <div class="page-heading"><div><p class="eyebrow">DEVICE / SETTINGS</p><h1 id="settings-title">按你的习惯使用</h1><p class="muted">设置保存在设备，重启和休眠唤醒后继续生效。</p></div><span id="settings-state" class="badge" role="status">尚未读取</span></div>
 <form id="settings-form"><fieldset id="settings-fields" disabled>
+<section class="card"><h2>开机方式 / Power-on mode</h2><label>电池供电时按键开机 / Battery button wake<select id="setting-boot-confirm"><option value="1">再按一次确认 / Press again to confirm</option><option value="0">单击直接开机 / Single press</option></select></label></section>
 <section class="card"><h2>语言 / Language</h2><label>界面语言 / Interface language<select id="setting-language"><option value="0">中文</option><option value="1">English</option></select></label></section>
 <section class="card"><h2>屏幕与背光</h2><div class="settings-grid">
 <label class="toggle"><input id="setting-battery" type="checkbox">电池图标内显示两位电量数字<span class="muted small">显示 00–99；100% 隐藏数字。电量为电压估算。</span></label>
 <label class="toggle"><input id="setting-blue" type="checkbox">光谱页显示 BL 蓝光比例<span class="muted small">400–500 nm 占 380–780 nm 的光谱能量比例。</span></label>
+<label class="toggle"><input id="setting-spectrum-peak" type="checkbox">设备光谱页显示峰值波长<span class="muted small">更改后立即保存到设备。</span></label>
 <label>背光模式<select id="setting-backlight"><option value="1">自动 · 跟随环境光</option><option value="0">手动 · 固定亮度</option></select></label>
 <label>手动亮度 / %<input id="setting-brightness" type="number" min="1" max="100" step="0.1" value="12.5" required><span class="muted small">手动模式生效，最低 1% 避免误关屏。</span></label>
 <label>空闲待机<select id="setting-idle"><option value="0">关闭自动待机</option><option value="30">30 秒</option><option value="60">1 分钟</option><option value="120">2 分钟</option><option value="300">5 分钟</option><option value="600">10 分钟</option><option value="1800">30 分钟</option><option value="3600">60 分钟</option></select></label>
 <label>HOLD 采集窗口<select id="setting-hold"><option value="500">0.5 秒</option><option value="1000">1 秒</option><option value="2000">2 秒</option><option value="3000">3 秒</option><option value="5000">5 秒</option><option value="10000">10 秒</option></select></label>
 </div><p class="muted small">连接热点控制台或蓝牙客户端时保持唤醒；低电压保护继续由设备执行。</p></section>
 <section class="card"><h2>显色指数 Ra</h2><label>首页 Ra 来源<select id="setting-ra-source"><option value="0">光谱重建计算（默认）</option><option value="1">CNN 直接输出</option></select><span class="muted small">保存后立即生效，重启后保留。首页和实时测量使用所选来源；光质页的 Ri / Ra 始终由重建光谱计算。</span></label></section>
-<section class="card"><h2>页面与按键</h2><div class="settings-grid"><label>启动页面<select id="setting-start"><option value="8">恢复上次页面</option></select><span class="muted small">下一次 App 启动或休眠唤醒时生效。</span></label><label class="toggle"><input id="setting-double-record" type="checkbox">光谱 HOLD 后双击启动自动监测<span class="muted small">关闭后，此手势不启动记录；实时光谱页固定显示 CNN 光谱。</span></label></div>
-<h3>长按切换页面的顺序</h3><p class="muted small">使用上移、下移调整。CIE 1931 色度页和调试页默认隐藏；将启动页面设为对应页可启用。连接页内单击切换 Wi-Fi / Bluetooth；Bluetooth 不单独参与长按轮换。保存后按新顺序切换。</p><ol id="setting-page-order" class="page-order"></ol></section>
+<section class="card"><h2>页面与按键</h2><div class="settings-grid"><label>启动页面<select id="setting-start"><option value="13">恢复上次页面</option></select><span class="muted small">下一次 App 启动或休眠唤醒时生效。</span></label><label class="toggle"><input id="setting-double-record" type="checkbox">光谱 HOLD 后双击启动自动监测<span class="muted small">关闭后，此手势不启动记录；实时光谱页固定显示 CNN 光谱。</span></label></div>
+<h3>长按切换页面的顺序</h3>
+<p class="muted small">保存后，仪表按列表顺序长按切换已勾选的页面和连接页。在连接页内单击切换 Wi-Fi / 蓝牙。</p><ol id="setting-page-order" class="page-order"></ol></section>
 <div class="actions"><button id="settings-save" type="submit" class="primary">保存设备设置</button><button id="settings-reset" type="button" class="secondary">恢复显示与操作默认设置</button></div>
 </fieldset><p id="settings-feedback" class="muted" role="status" aria-live="polite">进入此页面后读取设备配置。</p></form>
+<form id="rtc-form" class="card" aria-labelledby="rtc-title">
+<div class="card-heading"><h2 id="rtc-title">设备时钟</h2><button id="rtc-refresh" type="button" class="secondary">刷新时钟</button></div>
+<fieldset id="rtc-fields" disabled>
+<div class="settings-grid">
+<div><strong>当前设备时间</strong><p id="rtc-time">—</p></div>
+<div><strong>最近同步</strong><p id="rtc-last-sync">—</p></div>
+<div><strong>同步前偏差</strong><p id="rtc-offset">—</p></div>
+<div><strong>漂移率</strong><p id="rtc-drift">—</p></div>
+<div><strong>预计时钟误差</strong><p id="rtc-error">—</p></div>
+<div><strong>学习次数</strong><p id="rtc-samples">—</p></div>
+</div>
+<h3>自动同步来源</h3>
+<div class="settings-grid">
+<label class="toggle"><input type="checkbox" id="rtc-usb">USB 主机</label>
+<label class="toggle"><input type="checkbox" id="rtc-ble">蓝牙主机</label>
+<label class="toggle"><input type="checkbox" id="rtc-wifi">Wi-Fi 主机<span class="muted small">打开热点控制台时，若设备时间无效或已到同步周期，使用当前终端时间自动对时。</span></label>
+<label class="toggle"><input type="checkbox" id="rtc-ntp">设备 NTP</label>
+<label class="toggle"><input type="checkbox" id="rtc-boot-ntp">开机自动 NTP<span class="muted small">到达同步周期或时间无效时，通过已保存的 Wi-Fi 尝试同步。</span></label>
+<label class="toggle"><input type="checkbox" id="rtc-boot-screen">启动时钟确认页<span class="muted small">显示时钟后，3 秒内按键进入测量，否则返回待机。</span></label>
+<label>同步周期（秒）<input id="rtc-interval" type="number" min="60" max="2592000" step="1" required></label>
+<label>设备时区（相对 UTC 的分钟数）<input id="rtc-zone" type="number" min="-720" max="840" step="1" required></label>
+</div>
+<div class="actions"><button type="button" class="secondary" data-rtc-days="1">1 天</button><button type="button" class="secondary" data-rtc-days="3">3 天</button><button type="button" class="secondary" data-rtc-days="7">7 天</button><button type="button" class="secondary" data-rtc-days="30">30 天</button></div>
+<div class="actions"><button id="rtc-save" type="submit" class="primary">保存时钟配置</button><button id="rtc-sync" type="button" class="secondary">用当前终端时间同步</button></div>
+</fieldset>
+<p id="rtc-feedback" class="muted" role="status" aria-live="polite"></p>
+</form>
+<section class="card"><h2>热点 Web 光谱显示</h2><label class="toggle"><input id="setting-spectrum-nir" type="checkbox">显示近红外（380–900 nm）<span class="muted small">开启后切换为原始通道响应，包含 855 nm NIR 通道；设置保存在当前浏览器。</span></label></section>
 <section id="wifi-settings" aria-labelledby="wifi-title">
 <div class="network-grid">
 <section class="card"><div class="card-heading"><div><h2 id="wifi-title">Wi-Fi 配网</h2><p><a id="app-update-link" href="#">App 升级与更新服务器设置</a></p><p class="muted small">已自动开始扫描附近网络</p></div><button type="button" id="scan" class="secondary">重新扫描</button></div>
@@ -54,15 +85,19 @@
 <label for="password">Wi-Fi 密码</label><div class="password-field"><input id="password" name="password" type="password" maxlength="63" autocomplete="new-password" placeholder="输入所选网络的密码"><button id="show-password" type="button" aria-label="显示密码">显示</button></div>
 <p class="muted small" id="password-hint">加密网络为 8–63 个 ASCII 字符，开放网络可留空。</p>
 <p id="form-error" class="error" role="alert" hidden></p><button id="connect" class="primary" type="submit" disabled>连接并保存</button>
-</form></section>
+</form><section class="tip"><h3>已保存的 Wi-Fi <span id="saved-count">— / 3</span></h3><p class="muted small">连接时自动尝试已保存的网络。最多保存 3 个，同名网络更新密码。</p><div id="saved-networks"></div><p id="saved-feedback" class="muted small" role="status"></p><div class="actions"><button type="button" id="restore-saved" class="secondary">连接已保存网络</button><button type="button" id="refresh-saved" class="secondary">刷新列表</button></div></section></section>
 <aside class="card status-card"><span class="eyebrow">CONNECTION</span><h2 id="connection-title">等待配置网络</h2><p id="connection-detail" class="muted" role="status" aria-live="polite">设备端与此页面会同步显示连接结果。</p><dl><div><dt>连接网络</dt><dd id="connected-ssid">—</dd></div><div><dt>设备 IP</dt><dd id="station-ip">—</dd></div><div><dt>配置保存</dt><dd id="saved-state">尚未配置</dd></div></dl><div class="tip"><strong>保持与设备的连接</strong><p>配网时若手机提示“无互联网”，请选择保留连接。连接结果以取得 IP 为准，不代表互联网可达。</p><p>设备端离开热点页且没有客户端连接时，热点与网页服务会关闭。</p></div><button type="button" class="secondary" data-go="live">查看实时测量 <span aria-hidden="true">→</span></button></aside>
 </div></section>
 <section class="card"><h2>设备低功耗记录</h2><p class="muted small">可在这里启动，也可开启“光谱 HOLD 后双击启动”。自动采样时屏幕保持关闭；按键或插入 Type-C 退出。无需手机连接。断电可能丢失尚未写入的 RAM 尾批。</p><form id="device-recorder-config" class="record-fields"><label>采样间隔 / 秒<input id="device-recorder-interval" type="number" min="5" max="86400" value="30" required></label><label>每批写入帧数<input id="device-recorder-flush" type="number" min="1" max="8" value="4" required></label><button class="secondary" type="submit">保存设备配置</button></form><div class="actions"><button id="device-recorder-start" class="primary">启动自动监测</button><button id="device-recorder-reconnect" class="secondary">重新连接设备</button><button id="device-recorder-refresh" class="secondary">读取状态</button><button id="device-recorder-export" class="secondary">导出设备记录 JSON</button></div><p id="device-recorder-state" class="muted small" role="status">使用当前 App 未占用的 Flash 循环记录，保留时长按实际容量和采样间隔计算；这是存储估计，不是电池续航。安装新 App 可以覆盖记录，请先导出。</p></section>
 </section>
 <section id="records" class="view" aria-labelledby="records-title" hidden>
 <div class="page-heading"><div><p class="eyebrow">LIBRARY / MEASUREMENTS</p><h1 id="records-title">你的测量笔记</h1><p class="muted">当前浏览器本地保存，刷新后仍可查询。换手机前请导出。</p></div><span id="storage-state" class="badge">本地存储</span></div>
-<section class="card"><form id="query" class="query-grid"><label for="session">测量记录<select id="session"><option value="">选择一组记录</option></select></label><label for="from">开始时间<input id="from" type="datetime-local"></label><label for="to">结束时间<input id="to" type="datetime-local"></label><button class="secondary" type="submit">查询</button></form><p id="query-message" class="muted" role="status">开始记录或保存一帧后，会在这里出现。</p><div class="actions"><button id="csv" class="secondary" disabled>导出 CSV</button><button id="json" class="secondary" disabled>导出 JSON</button><button id="delete-session" class="text-button danger" disabled>删除此组记录</button></div></section>
-<section class="card"><div class="card-heading"><div><h2>测量明细</h2><p class="muted small">按保存时间排列 · 原始光谱、错误码和单位保留在导出文件中</p></div><span id="row-count" class="badge subtle">0 帧</span></div><div class="table-scroll"><table><thead><tr><th>时间</th><th>照度 / lx</th><th>色温 / K</th><th>Ra / 估算</th><th>状态</th></tr></thead><tbody id="rows"><tr><td colspan="5" class="empty">还没有测量记录，去实时页面保存第一束光。</td></tr></tbody></table></div><div class="pager"><button id="previous" class="secondary" disabled>上一页</button><span id="page-number" class="muted small">第 0 / 0 页</span><button id="next" class="secondary" disabled>下一页</button></div></section>
+<section class="card"><form id="query" class="query-grid"><label for="session">测量记录<select id="session"><option value="">选择一组记录</option></select></label><label for="from">开始时间<input id="from" type="datetime-local"></label><label for="to">结束时间<input id="to" type="datetime-local"></label><button class="secondary" type="submit">查询</button></form><p id="query-message" class="muted" role="status">开始记录或保存一帧后，会在这里出现。</p><p id="saved-plant-dose" hidden><span>累计 DLI</span> <strong id="saved-plant-dose-value">—</strong> mol/m²</p><div class="actions"><button id="csv" class="secondary" disabled>导出 CSV</button><button id="json" class="secondary" disabled>导出 JSON</button><button id="delete-session" class="text-button danger" disabled>删除此组记录</button></div></section>
+<section class="card" id="plant-history" hidden><h2>PPFD 历史趋势</h2>
+<div class="plant-history-chart"><h3>PPFD · µmol/m²/s</h3><canvas id="ppfd-history-plot" role="img" aria-label="PPFD"></canvas></div>
+<div class="plant-history-chart"><h3><span>累计 DLI</span> · mol/m²</h3><canvas id="dli-history-plot" role="img" aria-label="DLI"></canvas></div>
+<label>采样时间<input id="history-sample" type="range" min="0" max="0" value="0"></label><p id="history-reading" class="muted small" aria-live="polite"></p></section>
+<details class="card record-details" id="record-details"><summary><span>测量明细</span><span id="row-count" class="badge subtle">0 帧</span></summary><p class="muted small">按保存时间排列 · 原始光谱、错误码和单位保留在导出文件中</p><div class="table-scroll"><table><thead><tr><th>时间</th><th>照度 / lx</th><th>色温 / K</th><th>Ra / 估算</th><th>状态</th><th>PPFD / µmol/m²/s</th><th><span>累计 DLI</span> / mol/m²</th></tr></thead><tbody id="rows"><tr><td colspan="7" class="empty">还没有测量记录，去实时页面保存第一束光。</td></tr></tbody></table></div><div class="pager"><button id="previous" class="secondary" disabled>上一页</button><span id="page-number" class="muted small">第 0 / 0 页</span><button id="next" class="secondary" disabled>下一页</button></div></details>
 </section>
 
 <p id="app-message" class="app-message" role="status" aria-live="polite" hidden></p>

@@ -5,6 +5,21 @@ static const char *ui_translate(const char *s)
 {
  if(!ui_language)return s;
  static const struct {const char *zh,*en;} words[]={
+  {"很低","Very low"},
+  {"较低","Low"},
+  {"较高","High"},
+  {"达到或超过参考值","At/above reference"},
+  {"小光源 100 s 参考","Small source 100 s ref."},
+  {"自定义筛查分档","Custom scale"},
+  {"双击看数据","2x for readings"},
+  {"蓝光筛查","Blue screening"},
+  {"380-700 nm 估计","380-700 nm EST"},
+  {"H 小光源 100 s","H  Small source 100 s"},
+  {"照度","Illuminance"},
+  {"Ethr 参考","Ethr reference"},
+  {"低照度","Low light"},
+  {"光谱不足","Limited spectrum"},
+  {"超出范围","Out of range"},
   {"低","Low"},
   {"中等","Moderate"},
   {"高","High"},

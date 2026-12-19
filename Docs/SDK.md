@@ -43,7 +43,7 @@ API函数表以追加为原则；既有字段的偏移和含义不得静默变�
 
 完整 hello 回归需保留 GLASS、P01、UV、Ra来源、按键/待机组合、电池反色与充电显示、热点Web。主机检查通过后，仍需记录 IAP→Runtime→App 启动、App停止与替换、休眠/唤醒、无线与测量恢复的实板证据到 BUILD_VALIDATION。未做实板验收的发行包应明确标为候选包。
 
-## 独立 GitHub 仓库
+## 独立 SDK 双仓库
 
 完整工程保留原 Gitee 仓库，公开 SDK 在旁边的独立目录管理，禁止把完整工程的 Git 历史推送至 SDK 仓库。`sdk/` 只是发行模板，不能直接作为 SDK 仓库。
 
@@ -55,6 +55,32 @@ make sdk-sync SDK_REPO=../tinyspec-sdk
 
 `SDK_REPO` 必须在完整工程之外。同步前要求目标仓库干净且 origin 匹配；构建、导出和哈希验证通过后，只删除上一版清单拥有的过期文件，保留 `.git` 和其他仓库文件。导出文件与仓库自有文件冲突时停止。脚本不自动提交、打 tag、推送或连接设备。若同步后需要再次运行，先提交或移走目标目录的未提交修改。
 
-发布前在独立目录执行 `make verify`，并用 sdk.json 要求的编译器构建 hello 和 minimal。检查 `git diff` 和 Runtime/App 实际版本后提交，使用包含 Runtime/API/App 版本的 tag；发行压缩包可上传 GitHub Releases。SDK 自有代码许可见根目录 LICENSE，混合资源许可范围见 sdk/LICENSING.md。
+发布前在独立目录执行 `make verify`，并用 sdk.json 要求的编译器构建 hello 和 minimal。检查 `git diff` 和 Runtime/App 实际版本后提交。SDK 自有代码许可见根目录 LICENSE，混合资源许可范围见 sdk/LICENSING.md。
 
 仅调整导出/同步工具不涨 Runtime 号；若 Runtime 实现有新改动，仍按完整工程发布约定递增，重复构建同一发布不重复涨号。源码构建验证不代表实板已安装或验收。
+
+### GitHub 与 Gitee 同步
+
+SDK 的 GitHub 为 `git@github.com:OrvynAI/tinySpec.git`，Gitee 为 `git@gitee.com:orvyn/tinySpec.git`；完整工程的 Gitee 地址保持不变。独立 SDK 仓库保留 origin 的 GitHub fetch 地址，同时给 origin 配置两个 push URL：
+
+```sh
+# 在独立 SDK 仓库运行；以下 push URL 配置只需一次
+git remote add gitee git@gitee.com:orvyn/tinySpec.git
+git remote set-url --add --push origin git@github.com:OrvynAI/tinySpec.git
+git remote set-url --add --push origin git@gitee.com:orvyn/tinySpec.git
+git remote -v
+# 提交 SDK 变更后，普通推送会依次更新两个仓库
+git push origin main
+# 也可从完整工程运行 make sdk-push SDK_REPO=../tinyspec-sdk
+# 有发行 tag 时也明确推送至两个仓库
+git push origin tag <tag-name>
+```
+
+两个服务之间不具备原子事务；任一推送失败时修复连接或历史分歧，再运行同一条普通推送即可，已同步的一端会显示 up-to-date。不要使用 force 或 mirror 推送覆盖远端。`make sdk-sync` 保留独立目录的 `.git`，因此后续导出不会丢失双仓库配置。新 clone 需要重新配置本地 push URL。
+
+### 双仓库 Release
+
+- 首发为 `v1.0`，常规 SDK 更新递增小版本（`v1.1`、`v1.2`…），有破坏性兼容变更时递增主版本并将小版本归零。以两边实际发布记录和标签为准。重复构建、验证与同一发行重试沿用原版本。
+- AI 在验证通过并同步 SDK 提交后，使用指向同一 SDK 提交的标签，在 [GitHub](https://github.com/OrvynAI/tinySpec/releases) 和 [Gitee](https://gitee.com/orvyn/tinySpec/releases) 创建同名 Release。发布说明记录变更、Runtime/API/App 版本及验证范围。有发行附件时，两边使用同一份已验证文件。实板验收按本文件的发布门槛执行。
+- 发布前检查两边是否已有同名标签和 Release。若单边成功且标签指向预期提交，沿用同一版本补齐另一边；发现已存在的同名标签指向不同提交时，先查明冲突，禁止强制改标签或覆盖现有 Release。发布后核对两边标签指向、Release 状态和已上传附件，并报告链接。
+- API 凭据从本机安全存储或被 Git 忽略的项目根目录 `.release-tokens.env` 读取。令牌只用于对应服务的认证，不写入 SDK、发布说明或构建日志。

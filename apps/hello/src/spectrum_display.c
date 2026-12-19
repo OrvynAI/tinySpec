@@ -18,8 +18,14 @@
 #define TOP 48
 #define H 96
 #define AA 8
+#define PEAK_LABEL_X 50
+#define PEAK_LABEL_Y 152
+#define PEAK_LABEL_BLANK "         "
 static void plant_init(const RuntimeApi *);
 static void plant_draw(const RuntimeApi *);
+static void plant_record_browse(const RuntimeApi *);
+static void plant_record_stop(void);
+static int plant_recording;
 static int ready;
 static int display_page;
 static int show_f5;
@@ -46,6 +52,7 @@ static CnnHold hold_spd[51];
 static unsigned hold_spd_count;
 static RuntimeSpectrum cnn_frame;
 static int cnn_geometry;
+static int peak_label_visible;
 static uint32_t cnn_peak;
 static uint32_t hold_ra_flags;
 static uint32_t hold_stamps[7],hold_seen;
@@ -55,6 +62,7 @@ static int hold_collecting,hold_window_ready,hold_marker_visible;
 
 void spectrum_hold_cancel(void)
 {
+ if(display_page==8)plant_record_stop();
  if(hold_collecting)held=0;
  hold_collecting=hold_window_ready=0;
  hold_marker_visible=1;
@@ -259,7 +267,17 @@ static char *number(char *p,uint32_t n)
  return p;
 }
 #include "charging_display.h"
+#include "boot_clock_display.h"
+/* Freestanding App has no libgcc division helpers. Shift/subtract is bounded. */
+static uint64_t spectrum_div(uint64_t n,uint64_t d)
+{
+ if(!d)return 0;
+ uint64_t q=0,r=0;
+ for(unsigned i=64;i;i--){unsigned carry=(unsigned)(r>>63);r=(r<<1)|((n>>(i-1))&1);if(carry || r>=d){r-=d;q|=1ULL<<(i-1);}}
+ return q;
+}
 #include "glass_display.h"
+#include "ir_display.h"
 /* Page 7: same-capture Runtime light-quality cache. No spectral math or I2C
  * in the freestanding App. Swatches identify samples, not measured scores. */
 #define QUALITY_R9_BG 0x6008
@@ -346,6 +364,54 @@ static char *quality_fixed(char *p,uint32_t v,unsigned decimals)
  }
  *p=0;return p;
 }
+static uint16_t color(unsigned wavelength)
+{
+ static const uint16_t stops[]={380,440,490,510,550,580,610,660,780,900};
+ static const uint8_t rgb[][3]={{112,0,255},{24,20,255},{0,185,255},{0,230,90},{115,245,0},{255,235,0},{255,140,0},{245,25,15},{190,15,40},{100,30,70}};
+ unsigned i=0;while(i<8 && wavelength>stops[i+1])i++;
+ unsigned t=wavelength-stops[i],span=stops[i+1]-stops[i],v[3];
+ for(unsigned k=0;k<3;k++)v[k]=(rgb[i][k]*(span-t)+rgb[i+1][k]*t)/span;
+ return RUNTIME_RGB565(v[0],v[1],v[2]);
+}
+/* RGB565 coverage blend, used for the subpixel edge and translucent fill. */
+static inline __attribute__((always_inline)) uint16_t blend(uint16_t bg,uint16_t fg,unsigned alpha)
+{
+ if(!bg) {
+  unsigned r=(((fg>>11)&31)*alpha)>>8;
+  unsigned g=(((fg>>5)&63)*alpha)>>8;
+  unsigned b=((fg&31)*alpha)>>8;
+  return (uint16_t)((r<<11)|(g<<5)|b);
+ }
+ /* Bias the signed channel delta by a whole number of 256s. This gives
+  * exact floor rounding with unsigned shifts and one multiply per channel. */
+ unsigned r0=(bg>>11)&31,g0=(bg>>5)&63,b0=bg&31;
+ unsigned r=(r0*256+8192+((int)((fg>>11)&31)-(int)r0)*(int)alpha)>>8;
+ unsigned g=(g0*256+16384+((int)((fg>>5)&63)-(int)g0)*(int)alpha)>>8;
+ unsigned b=(b0*256+8192+((int)(fg&31)-(int)b0)*(int)alpha)>>8;
+ r-=32;g-=64;b-=32;
+ return (uint16_t)((r<<11)|(g<<5)|b);
+}
+/* Paint small data graphics directly into the display's leased strips. */
+typedef void (*PlotRow)(uint16_t *,unsigned,const void *);
+static int ui_plot(const RuntimeApi *api,int x,int y,unsigned w,unsigned h,PlotRow row,const void *data)
+{
+ if(!api->display_stream_begin)return DISPLAY_INVALID;
+ RuntimeDisplayRegion region={.x=x,.y=y,.width=w,.height=h};
+ int e=api->display_stream_begin(&region,sizeof(region));
+ if(e)return e;
+ for(unsigned top=0;top<h && !e;) {
+  RuntimeDisplayBuffer buffer;
+  e=api->display_stream_acquire(&buffer,sizeof(buffer));
+  if(e)break;
+  unsigned rows=buffer.rows<h-top?buffer.rows:h-top;
+  for(unsigned j=0;j<rows;j++)row(buffer.pixels+j*buffer.stride,top+j,data);
+  e=api->display_stream_submit(buffer.token,rows);
+  top+=rows;
+ }
+ int end=api->display_stream_end();
+ return e?e:end;
+}
+#include "flash_display.h"
 static void quality_score(const RuntimeApi *api,int x,int y,int32_t v,unsigned width,int decimal,int estimate)
 {
  char value[20],*p=value;
@@ -393,6 +459,7 @@ static int draw_blue_ratio(const RuntimeApi *api,int valid)
  }
  return text(api,274,34,label,0xffff);
 }
+#include "blue_light_display.h"
 static void quality_render(const RuntimeApi *api,const RuntimeLightQuality *q)
 {
  unsigned valid=q?q->valid:0;
@@ -546,6 +613,7 @@ static void draw_color_debug(const RuntimeApi *api,const RuntimeSensorReading *f
 /* Fixed-point coverage raster, streamed in bounded two-row tiles. */
 static unsigned uv_peak_value[31],uv_peak_stamp[31];
 static char uv_previous_peak[16];
+static char uv_previous_signal[16];
 enum { UV_CONTENT_Y_OFFSET = 8 };
 static int uv_decoration(const RuntimeApi *api)
 {
@@ -661,6 +729,17 @@ static int uv_gauge(const RuntimeApi *api,unsigned value,int valid)
  }
  return 0;
 }
+/* Relative UV signal expressed as counts at 18x gain and 400 ms. */
+static uint32_t uv_equivalent_counts(const RuntimeApi *api,const RuntimeSensorReading *f)
+{
+ if(!f->count || (f->flags&RUNTIME_SENSOR_SATURATED) || f->values[0]>0xfffffU ||
+    (uint32_t)(api->millis()-f->timestamp_ms)>5000U)return UINT32_MAX;
+ unsigned gain=f->gain_milli/1000,ms=f->integration_us/1000;
+ unsigned exposure=gain<=18 && ms<=400?gain*ms:0;
+ if(!exposure || 7200U%exposure || 7200U/exposure>288)return UINT32_MAX;
+ return f->values[0]*(7200U/exposure);
+}
+
 static void draw_uv(const RuntimeApi *api,const RuntimeSensorReading *frame,int32_t error)
 {
  static const char *const grades[]={"低","中等","高","很高","极高"};
@@ -675,14 +754,18 @@ static void draw_uv(const RuntimeApi *api,const RuntimeSensorReading *frame,int3
  static const uint16_t colors[]={0x6f94,0xfee9,0xfd28,0xfc10,0xcf1f};
  static const unsigned limits[]={30,60,80,110};
  int valid=!error && frame && frame->count;
+ int fresh=valid && (uint32_t)(api->millis()-frame->timestamp_ms)<=5000U;
  int saturated=valid && (frame->flags&RUNTIME_SENSOR_SATURATED);
  char index[16]="--";
+ char signal[16]="UV --";
+ uint32_t equivalent=valid?uv_equivalent_counts(api,frame):UINT32_MAX;
+ if(equivalent!=UINT32_MAX)*number(signal+3,equivalent)=0;
  const char *grade=saturated?"已饱和":"无数据";
  const char *const *tips=0;
  uint16_t accent=0x9cf3;
  unsigned tenths=0;
  int state=saturated?6:5;
- if(valid && !saturated && (uint32_t)(api->millis()-frame->timestamp_ms)<=5000U) {
+ if(fresh && !saturated) {
   if(shse_uv_tenths(frame->values[0],frame->gain_milli,frame->integration_us,&tenths)) {
    unsigned band=0;
    while(band<4 && tenths>=limits[band])band++;
@@ -698,6 +781,10 @@ static void draw_uv(const RuntimeApi *api,const RuntimeSensorReading *frame,int3
      ui_center_field(api,142,52+UV_CONTENT_Y_OFFSET,"UVI",0xffff,12,64) ||
      ui_center_field(api,142,69+UV_CONTENT_Y_OFFSET,index,accent,32,80) ||
      ui_center_field(api,142,111+UV_CONTENT_Y_OFFSET,grade,accent,16,80))goto failed;
+ }
+ unsigned signal_pos=0;while(signal[signal_pos] && signal[signal_pos]==uv_previous_signal[signal_pos])signal_pos++;
+ if(uv_previous_state<0 || signal[signal_pos]!=uv_previous_signal[signal_pos]) {
+  if(ui_center_field(api,142,133+UV_CONTENT_Y_OFFSET,signal,0x7bef,8,104))goto failed;
  }
  char peak[16]="--";
  if(state<5) {
@@ -729,6 +816,9 @@ static void draw_uv(const RuntimeApi *api,const RuntimeSensorReading *frame,int3
  }
  for(unsigned i=0;i<sizeof(uv_previous_index);i++) {
   uv_previous_index[i]=index[i];if(!index[i])break;
+ }
+ for(unsigned i=0;i<sizeof(uv_previous_signal);i++) {
+  uv_previous_signal[i]=signal[i];if(!signal[i])break;
  }
  uv_previous_state=state;
  return;
@@ -947,7 +1037,7 @@ void spectrum_display_metric(const RuntimeApi *api,uint32_t kind,const RuntimeSe
  }
  if(!display_input(kind,f,error))return;
  if(!ready || api->should_stop() || (!painting_page && api->key_pressed && api->key_pressed()))return;
- if(display_page==9 || display_page==8)return;
+ if(display_page==APP_PAGE_IR || display_page==APP_PAGE_FLASH || display_page==9 || display_page==8 || display_page==APP_PAGE_BLUE_LIGHT)return;
  if(display_page==7) {if(kind==RUNTIME_SENSOR_COLOR)draw_quality(api,f,error);return;}
  if(display_page==5)return;
  if(display_page==4) {if(kind==RUNTIME_SENSOR_UV)draw_uv(api,f,error);return;}
@@ -1035,8 +1125,12 @@ void spectrum_display_power(const RuntimeApi *api,const RuntimePowerReading *r)
 }
 void spectrum_display_animate(const RuntimeApi *api)
 {
+ if(display_page==APP_PAGE_IR && ready && !api->should_stop())ir_render(api,0);
+ if(display_page==APP_PAGE_FLASH && ready && !api->should_stop()){flash_render(api,0);return;}
  if(display_page==9 && ready && !api->should_stop() && !(api->key_pressed && api->key_pressed()))glass_poll(api);
  if(display_page==8){plant_draw(api);return;}
+ if(display_page==APP_PAGE_BLUE_LIGHT && ready && !held && !api->should_stop() &&
+    !(api->key_pressed && api->key_pressed()))blue_light_poll(api,0);
  if(display_page==7 && ready && !api->should_stop() && !(api->key_pressed && api->key_pressed())) {
   quality_refresh(api,0);
  }
@@ -1048,33 +1142,6 @@ void spectrum_display_animate(const RuntimeApi *api)
  uint32_t phase=(uint32_t)(api->millis()-battery_epoch)/100;
  if(phase==battery_frame)return;
  if(!draw_battery(api,phase))battery_frame=phase;
-}
-static uint16_t color(unsigned wavelength)
-{
- static const uint16_t stops[]={380,440,490,510,550,580,610,660,780,900};
- static const uint8_t rgb[][3]={{112,0,255},{24,20,255},{0,185,255},{0,230,90},{115,245,0},{255,235,0},{255,140,0},{245,25,15},{190,15,40},{100,30,70}};
- unsigned i=0;while(i<8 && wavelength>stops[i+1])i++;
- unsigned t=wavelength-stops[i],span=stops[i+1]-stops[i],v[3];
- for(unsigned k=0;k<3;k++)v[k]=(rgb[i][k]*(span-t)+rgb[i+1][k]*t)/span;
- return RUNTIME_RGB565(v[0],v[1],v[2]);
-}
-/* RGB565 coverage blend, used for the subpixel edge and translucent fill. */
-static inline __attribute__((always_inline)) uint16_t blend(uint16_t bg,uint16_t fg,unsigned alpha)
-{
- if(!bg) {
-  unsigned r=(((fg>>11)&31)*alpha)>>8;
-  unsigned g=(((fg>>5)&63)*alpha)>>8;
-  unsigned b=((fg&31)*alpha)>>8;
-  return (uint16_t)((r<<11)|(g<<5)|b);
- }
- /* Bias the signed channel delta by a whole number of 256s. This gives
-  * exact floor rounding with unsigned shifts and one multiply per channel. */
- unsigned r0=(bg>>11)&31,g0=(bg>>5)&63,b0=bg&31;
- unsigned r=(r0*256+8192+((int)((fg>>11)&31)-(int)r0)*(int)alpha)>>8;
- unsigned g=(g0*256+16384+((int)((fg>>5)&63)-(int)g0)*(int)alpha)>>8;
- unsigned b=(b0*256+8192+((int)(fg&31)-(int)b0)*(int)alpha)>>8;
- r-=32;g-=64;b-=32;
- return (uint16_t)((r<<11)|(g<<5)|b);
 }
 /* Monotone cubic Hermite: limit tangents so sparse bands cannot overshoot
  * either endpoint. Coordinates/heights are Q8; no heap, float or libm. */
@@ -1287,8 +1354,13 @@ static void init_page(const RuntimeApi *api,int replay)
  if(api->display_get_info(&info,sizeof(info)) || info.width!=W || info.height!=172)return;
  if(api->display_fill(0))return;
  flicker_seen=0;flicker_frequency=0;flicker_stamp=0;
+ if(display_page==APP_PAGE_IR){held=0;ready=1;ir_layout(api);(void)draw_battery(api,0);return;}
+ if(display_page==APP_PAGE_FLASH){held=0;ready=1;flash_render(api,1);return;}
  if(display_page==9){held=0;ready=1;glass_panel_stage=-1;glass_render(api);(void)draw_battery(api,0);return;}
  if(display_page==8){ready=1;plant_init(api);return;}
+ if(display_page==APP_PAGE_BLUE_LIGHT) {
+  ready=1;blue_details=0;blue_light_layout(api);blue_light_poll(api,1);(void)draw_battery(api,0);return;
+ }
  if(display_page==7) {
   quality_painted=0;
   if(!held)quality_known=0;
@@ -1359,6 +1431,7 @@ void spectrum_display_init(const RuntimeApi *api,unsigned page)
  for(unsigned i=0;i<6;i++)held_errors[i]=RUNTIME_SENSOR_UNAVAILABLE;
  if(page==9)glass_clear(api);
  display_page=page;
+ if(page==APP_PAGE_FLASH)flash_command=FLASH_RESET;
  init_page(api,0);
 }
 void spectrum_display_update(const RuntimeApi *api,const RuntimeSensorReading *frame,int32_t error)
@@ -1419,6 +1492,36 @@ void spectrum_display_update(const RuntimeApi *api,const RuntimeSensorReading *f
  }
  if(cnn_geometry)prepare_cnn_curve();
  if(peak && !prepare_stroke(api))return;
+ int peak_x=0,peak_y=-4;
+ if(app_spectrum_peak_preference(api,-1)==1) {
+  unsigned wavelength=0;
+  uint32_t highest=0;
+  if(!error && frame && frame->count==18 && !(frame->flags&RUNTIME_SENSOR_SATURATED)) {
+   if(cnn_geometry) {
+    /* The display curve passes through the same 8 nm knots as the Web chart. */
+    for(unsigned i=0;i<=400;i+=8)if(cnn_frame.values[i]>highest) {
+     highest=cnn_frame.values[i];wavelength=380+i;
+    }
+   } else if(!calibrated) {
+    for(unsigned i=1;i<count;i++)if(values[i]>highest) {
+     highest=values[i];wavelength=plot_nm[i];
+    }
+   }
+  }
+  char label[]=PEAK_LABEL_BLANK;
+  if(wavelength) {
+   label[0]='P';label[1]='K';
+   char *p=number(label+3,wavelength);
+   *p++=' ';*p++='n';*p++='m';
+   peak_x=((wavelength-380)*(W-1)+(end_nm-380)/2)/(end_nm-380);
+   peak_y=(stroke_center[peak_x*AA+AA/2]+128)/256;
+  }
+  if(text(api,PEAK_LABEL_X,PEAK_LABEL_Y,label,0xffff))return;
+  peak_label_visible=wavelength!=0;
+ } else if(peak_label_visible) {
+  if(text(api,PEAK_LABEL_X,PEAK_LABEL_Y,PEAK_LABEL_BLANK,0xffff))return;
+  peak_label_visible=0;
+ }
  uint32_t geometry_ms=perf_now(api)-started;
  uint32_t raster_start=perf_now(api);
  /* Frame invariants: row opacity and the highlighted curve color. */
@@ -1455,6 +1558,14 @@ void spectrum_display_update(const RuntimeApi *api,const RuntimeSensorReading *f
     }
    }
    tile[row*W+x]=pixel;
+   }
+  }
+  for(unsigned row=0;row<rows;row++) {
+   int dy=(int)(y+row)-peak_y;
+   if(dy<-3 || dy>3)continue;
+   for(int dx=-3;dx<=3;dx++) {
+    int x=peak_x+dx;
+    if(x>=0 && x<W && dx*dx+dy*dy<=9)tile[row*W+x]=0xffff;
    }
   }
   transfer_start=perf_now(api);
@@ -1717,8 +1828,9 @@ static void draw_xy(const RuntimeApi *api,const RuntimeSensorReading *f,int32_t 
 }
 void spectrum_display_show(const RuntimeApi *api,unsigned page)
 {
+ if(page==APP_PAGE_FLASH && display_page!=APP_PAGE_FLASH){flash_command=FLASH_RESET;flash_painted=UINT32_MAX;}
  if(page==9 && display_page!=9)glass_clear(api);
- if(page==8 || display_page==8 || page==5 || display_page==5 || (page==7 && display_page!=7) || (!page && display_page))held=0;
+ if(page==APP_PAGE_IR || display_page==APP_PAGE_IR || page==APP_PAGE_BLUE_LIGHT || display_page==APP_PAGE_BLUE_LIGHT || page==8 || display_page==8 || page==5 || display_page==5 || (page==7 && display_page!=7) || (!page && display_page))held=0;
  display_page=page;
  int replay=held || (api->version>=0x10005 &&
   api->size>=offsetof(RuntimeApi,sensor_cached)+sizeof(api->sensor_cached) && api->sensor_cached);
@@ -1727,7 +1839,7 @@ void spectrum_display_show(const RuntimeApi *api,unsigned page)
  /* Repaint from Runtime's cache even if telemetry already deduplicated it.
   * No acquisition, I2C access, or sampling ownership in the App. */
  replaying=0;
- if(!ready || !replay)return;
+ if(!ready || !replay || page==APP_PAGE_BLUE_LIGHT || page==APP_PAGE_FLASH || page==APP_PAGE_IR)return;
  /* An explicit page change must paint even while the long-press key is down. */
  painting_page=1;
  for(uint32_t kind=1;kind<=6;kind++) {
@@ -1939,12 +2051,32 @@ void spectrum_display_toggle_f5(const RuntimeApi *api)
 }
 
 void spectrum_display_glass_reference(const RuntimeApi *api)
-{if(display_page==9)glass_reset(api);}
+{
+ if(display_page==APP_PAGE_BLUE_LIGHT) {
+  blue_toggle_details(api);
+  if(held)(void)ui_field(api,14,5,"HOLD",0xffe0,12,98);
+  return;
+ }
+ if(display_page==APP_PAGE_FLASH){flash_command=FLASH_RESET;flash_render(api,1);return;}
+ if(display_page==9)glass_reset(api);
+}
 
 void spectrum_display_toggle_hold(const RuntimeApi *api)
 {
+ if(display_page==APP_PAGE_IR){
+  held=!held;
+  if(held)ir_status_field(api,"HOLD",0xffe0);
+  return;
+ }
+ if(display_page==APP_PAGE_FLASH){flash_command=(flash_reading.flags&FLASH_RUNNING)?FLASH_STOP:FLASH_START;flash_render(api,1);return;}
  if(display_page==9){glass_click(api);return;}
- if(display_page==8){held=!held;(void)text(api,100,3,held?"HOLD":"    ",0xffe0);return;}
+ if(display_page==APP_PAGE_BLUE_LIGHT) {
+  held=!held;
+  (void)ui_field(api,14,5,held?"HOLD":"蓝光筛查",held?0xffe0:0xffff,12,98);
+  if(!held)blue_light_poll(api,1);
+  return;
+ }
+ if(display_page==8){plant_record_browse(api);return;}
  log_status_known=0;
  if(!display_page && held) {
   spectrum_hold_cancel();
@@ -1968,6 +2100,96 @@ static uint32_t plant_stamp,plant_hash;
 static int plant_seen,plant_painted,plant_uv_seen;
 static uint32_t plant_uv_value;
 static uint32_t plant_metrics[9];
+
+/* Integrate minute samples and retain roughly three hours of five-minute
+ * checkpoints in the App RAM budget. */
+#define PLANT_LOG_INTERVAL_MS 60000U
+#define PLANT_LOG_CAPACITY 36U
+typedef struct {
+ uint32_t elapsed_ms,ppfd_milli,dose_micro;
+} PlantLogSample;
+static PlantLogSample plant_log[PLANT_LOG_CAPACITY];
+static unsigned plant_log_next,plant_log_count,plant_log_back;
+static uint32_t plant_log_started,plant_log_stamp,plant_log_model,plant_log_calibration,plant_log_ppfd;
+static uint64_t plant_log_integral;
+static int plant_log_adjacent,plant_log_dirty;
+
+int spectrum_display_plant_recording(void) {return plant_recording;}
+
+static void plant_record_checkpoint(uint32_t elapsed,uint32_t ppfd)
+{
+ plant_log[plant_log_next]=(PlantLogSample){
+  elapsed,ppfd,(uint32_t)spectrum_div(plant_log_integral,2000000U)
+ };
+ plant_log_next=(plant_log_next+1)%PLANT_LOG_CAPACITY;
+ if(plant_log_count<PLANT_LOG_CAPACITY)plant_log_count++;
+}
+
+static void plant_record_stop(void)
+{
+ if(!plant_recording)return;
+ plant_recording=0;
+ unsigned i=(plant_log_next+PLANT_LOG_CAPACITY-1)%PLANT_LOG_CAPACITY;
+ uint32_t elapsed=plant_log_stamp-plant_log_started;
+ if(plant_log_count && elapsed!=plant_log[i].elapsed_ms)
+  plant_record_checkpoint(elapsed,plant_log_ppfd);
+ plant_log_dirty=1;
+}
+
+void spectrum_display_plant_record_toggle(const RuntimeApi *a)
+{
+ if(display_page!=8 || a->version<0x10021 ||
+    a->size<offsetof(RuntimeApi,plant_cached)+sizeof(a->plant_cached) || !a->plant_cached)return;
+ if(plant_recording)plant_record_stop();
+ else {
+  plant_log_next=plant_log_count=0;
+  plant_log_integral=0;
+  plant_log_stamp=plant_log_ppfd=0;
+  plant_log_adjacent=0;
+  plant_log_started=a->millis();
+  plant_recording=1;
+ }
+ spectrum_display_show(a,8);
+}
+
+static void plant_record_browse(const RuntimeApi *a)
+{
+ if(plant_recording)return;
+ if(!plant_log_count) {
+  held=!held;
+  (void)text(a,100,3,held?"HOLD":"    ",0xffe0);
+ } else if(plant_log_back>=plant_log_count) {
+  spectrum_display_show(a,8);
+ } else {
+  plant_log_back++;
+  plant_log_dirty=1;
+ }
+}
+
+static void plant_record_sample(const RuntimePlant *frame,uint32_t now)
+{
+ uint32_t stamp=frame->spectrum.timestamp_ms;
+ if(!(frame->valid&RUNTIME_PLANT_ABSOLUTE) || now-stamp>5000U ||
+    (!plant_log_count && (int32_t)(stamp-plant_log_started)<0)) {
+  plant_log_adjacent=0;
+  return;
+ }
+ unsigned previous_index=(plant_log_next+PLANT_LOG_CAPACITY-1)%PLANT_LOG_CAPACITY;
+ const PlantLogSample *previous=&plant_log[previous_index];
+ uint32_t delta=stamp-plant_log_stamp;
+ if(plant_log_count && delta<PLANT_LOG_INTERVAL_MS)return;
+ if(plant_log_count && plant_log_adjacent && delta<=2*PLANT_LOG_INTERVAL_MS &&
+    plant_log_model==frame->spectrum.model_id && plant_log_calibration==frame->spectrum.calibration_id)
+  plant_log_integral+=((uint64_t)plant_log_ppfd+frame->ppfd_milli)*delta;
+ uint32_t elapsed=stamp-plant_log_started;
+ if(!plant_log_count || elapsed-previous->elapsed_ms>=5*PLANT_LOG_INTERVAL_MS)
+  plant_record_checkpoint(elapsed,frame->ppfd_milli);
+ plant_log_ppfd=frame->ppfd_milli;
+ plant_log_stamp=stamp;
+ plant_log_model=frame->spectrum.model_id;
+ plant_log_calibration=frame->spectrum.calibration_id;
+ plant_log_adjacent=plant_log_dirty=1;
+}
 static void plant_num(char *s,uint32_t v,unsigned decimals)
 {
  if(v==UINT32_MAX){s[0]='-';s[1]='-';s[2]=0;return;}
@@ -1978,17 +2200,73 @@ static void plant_num(char *s,uint32_t v,unsigned decimals)
  while(base>1){base/=10;s[j++]=(char)('0'+v/base%10);}s[j]=0;
 }
 
+static void plant_dose_text(char *out,uint32_t dose)
+{
+ out=number(out,dose/1000000U);
+ *out++='.';
+ for(uint32_t scale=100000;scale;scale/=10)*out++=(char)('0'+dose/scale%10);
+ *out=0;
+}
+
+static void plant_record_report(const RuntimeApi *a,const char *kind,unsigned position,
+                                uint32_t stamp,uint32_t ppfd,uint32_t dose)
+{
+ if(!a->log)return;
+ char line[100],*out=line;
+ const char *prefix="PPFD ";
+ while(*prefix)*out++=*prefix++;
+ while(*kind)*out++=*kind++;
+ *out++=' ';out=number(out,position);
+ *out++=' ';out=number(out,stamp);
+ *out++=' ';out=number(out,ppfd);
+ *out++=' ';out=number(out,dose);
+ a->log(line,(uint32_t)(out-line));
+}
+
+static int plant_record_status(const RuntimeApi *a)
+{
+ if(!plant_log_dirty)return 0;
+ char value[16];
+ if(plant_log_back) {
+  unsigned i=(plant_log_next+PLANT_LOG_CAPACITY-plant_log_back)%PLANT_LOG_CAPACITY;
+  const PlantLogSample *sample=&plant_log[i];
+  char label[32]="LOG -",*out=number(label+5,plant_log_back);
+  *out++=' ';*out++='+';out=number(out,sample->elapsed_ms/60000U);
+  *out++='m';*out=0;
+  RuntimeDisplayDraw clear={.op=DISPLAY_FILL_RECT,.x=0,.y=0,.color=0,.data.rect={320,170}};
+  if(a->display_draw(&clear,sizeof(clear)) ||
+     text(a,16,8,label,0xffe0) ||
+     text(a,16,44,"PPFD (umol/m2/s)",0x9cf3) ||
+     text(a,16,104,"DLI SUM (mol/m2)",0x9cf3))return 1;
+  plant_num(value,sample->ppfd_milli,2);
+  if(ui_field(a,16,60,value,0xa7f3,24,220))return 1;
+  plant_dose_text(value,sample->dose_micro);
+  if(ui_field(a,16,120,value,0xa7f3,24,220))return 1;
+  plant_record_report(a,"history",plant_log_back,sample->elapsed_ms,sample->ppfd_milli,sample->dose_micro);
+ } else if(plant_recording || plant_log_count) {
+  uint32_t dose=(uint32_t)spectrum_div(plant_log_integral,2000000U);
+  plant_dose_text(value,dose);
+  if(ui_field(a,134,3,plant_recording?"DLI REC":"DLI SUM",0x9cf3,12,75))return 1;
+  int drawn=ui_field(a,134,17,value,0xa7f3,16,75);
+  if(drawn==DISPLAY_INVALID)drawn=ui_field(a,134,17,value,0xa7f3,12,75);
+  if(drawn)return 1;
+  plant_record_report(a,plant_recording?"record":"stopped",plant_log_count,plant_log_stamp,plant_log_ppfd,dose);
+ }
+ plant_log_dirty=0;
+ return 0;
+}
+
 /* Keep metric titles left of x232: radio status owns x232..266/y4..20. */
 static void plant_init(const RuntimeApi *a)
 {
- plant_seen=plant_painted=plant_uv_seen=0;plant_stamp=plant_hash=0;plant_uv_value=UINT32_MAX;
+ plant_seen=plant_painted=plant_uv_seen=0;plant_log_back=0;plant_log_dirty=1;plant_stamp=plant_hash=0;plant_uv_value=UINT32_MAX;
  for(unsigned i=0;i<9;i++)plant_metrics[i]=UINT32_MAX;
  (void)text(a,16,3,"PPFD",0x9cf3);(void)text(a,134,3,"DLI12",0x9cf3);
  (void)draw_battery(a,0);
  (void)ui_field(a,16,17,"--",0xa7f3,32,112);
  (void)ui_field(a,134,17,"--",0xa7f3,32,70);
  if(runtime_has_uv(a)) {
-  (void)text(a,212,3,"UV",0x9cf3);
+  (void)ui_aa_field_height(a,212,3,"UV",0x9cf3,10,STATUS_RADIO_LEFT_X-212,0,0,12);
   (void)ui_field(a,212,22,"--",0xcbbf,24,92);
  }
  (void)text(a,16,120,"380",0x9cf3);(void)text(a,136,120,"nm",0x9cf3);(void)text(a,280,120,"780",0x9cf3);
@@ -2057,19 +2335,12 @@ static int plant_bar(const RuntimeApi *a,const uint32_t share[3],int valid)
  if(a->display_stream_end())result=-1;
  return result;
 }
-/* Relative sensor signal only: normalize to18x/400ms; no UVI or invented
- * UVA/UVB W/m2 conversion. This is not the daylight-only UV model. */
 static int plant_uv_draw(const RuntimeApi *a)
 {
- RuntimeSensorReading f;uint32_t value=UINT32_MAX;
+ RuntimeSensorReading f;
  int e=a->sensor_cached?a->sensor_cached(RUNTIME_SENSOR_UV,&f,sizeof(f)):RUNTIME_SENSOR_UNAVAILABLE;
  if(e==RUNTIME_SENSOR_BUSY)return 0;
- if(!e && f.count && !(f.flags&RUNTIME_SENSOR_SATURATED) && f.values[0]<=0xfffffU &&
-    (uint32_t)(a->millis()-f.timestamp_ms)<=5000U){
-  unsigned gain=f.gain_milli/1000,ms=f.integration_us/1000;
-  unsigned exposure=gain<=18 && ms<=400?gain*ms:0;
-  if(exposure && 7200U%exposure==0 && 7200U/exposure<=288)value=f.values[0]*(7200U/exposure);
- }
+ uint32_t value=e?UINT32_MAX:uv_equivalent_counts(a,&f);
  if(plant_uv_seen && plant_uv_value==value)return 0;
  char s[16];if(value==UINT32_MAX){s[0]='-';s[1]='-';s[2]=0;}else *number(s,value)=0;
  int r=ui_field(a,212,22,s,0xcbbf,24,92);
@@ -2081,10 +2352,13 @@ static int plant_uv_draw(const RuntimeApi *a)
 static void plant_draw(const RuntimeApi *a)
 {
  if(!ready || held || a->should_stop() || (a->key_pressed && a->key_pressed()))return;
+ if(plant_log_back){(void)plant_record_status(a);return;}
  RuntimePlant next;
  if(a->version<0x10021 || a->size<offsetof(RuntimeApi,plant_cached)+sizeof(a->plant_cached) || !a->plant_cached)return;
  int32_t e=a->plant_cached(&next,sizeof(next));if(e==RUNTIME_SENSOR_BUSY)return;
  if(e){next=(RuntimePlant){0};next.spectrum.timestamp_ms=UINT32_MAX;}
+ if(plant_recording)plant_record_sample(&next,a->millis());
+ if(plant_record_status(a))return;
  if(runtime_has_uv(a) && plant_uv_draw(a))return;
  if(plant_seen && plant_stamp==next.spectrum.timestamp_ms)return;
  int shape=next.valid&RUNTIME_PLANT_SHAPE,absolute=next.valid&RUNTIME_PLANT_ABSOLUTE;
@@ -2092,7 +2366,8 @@ static void plant_draw(const RuntimeApi *a)
   shape?next.blue_permille:UINT32_MAX,shape?next.green_permille:UINT32_MAX,shape?next.red_permille:UINT32_MAX,
   absolute?next.eppfd_milli:UINT32_MAX,absolute?next.fr_milli:UINT32_MAX,shape?next.rb_milli:UINT32_MAX,(uint32_t)shape};
  char number_buf[16],buf[24];
- for(unsigned k=0;k<2;k++)if(!plant_painted || values[k]!=plant_metrics[k]){
+ for(unsigned k=0;k<2;k++)if((!k || (!plant_recording && !plant_log_count)) &&
+    (!plant_painted || values[k]!=plant_metrics[k])){
   plant_num(number_buf,values[k],1);
   unsigned x=k?134:16,width=k?70:112;
   int r=ui_field(a,x,17,number_buf,0xa7f3,32,width);

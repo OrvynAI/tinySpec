@@ -1,4 +1,5 @@
 #include "radio_test.h"
+#include <stddef.h>
 static char *text(char *p,const char *s) {while(*s) *p++=*s++; return p;}
 static char *number(char *p,int32_t value)
 {
@@ -64,7 +65,7 @@ void radio_self_test(const RuntimeApi *api)
   char bytes[128],*p=text(bytes,"hello ");p=text(p,name);p=text(p,": scanning");
   api->log(bytes,(uint32_t)(p-bytes));
   RuntimeRadioScan scan;
-  int rc=(api->version>=0x00010009U && api->size>=sizeof(RuntimeApi) && api->wifi_control && api->ble_control)
+  int rc=(api->version>=0x00010009U && api->size>=offsetof(RuntimeApi,ble_control)+sizeof(api->ble_control) && api->wifi_control && api->ble_control)
    ?controlled_scan(api,kind,&scan):api->radio_scan(kind,&scan,sizeof(scan));
   if(rc==RUNTIME_RADIO_STOPPED) return;
   p=text(bytes,"hello ");p=text(p,name);p=text(p,": ");

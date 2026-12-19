@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import time
 from types import SimpleNamespace
-from .common import InvalidResponse, TransportError, sensor_record, timeout_value
+from .common import InvalidResponse, TransportError, sensor_record, timeout_value, command_request, command_result
 
 
 def backend():
@@ -22,7 +22,7 @@ def backend():
 
 class UsbClient:
     transport = 'usb'
-    capabilities = ('scan', 'info', 'board', 'boot', 'app_status', 'app_start', 'app_stop',
+    capabilities = ('command', 'scan', 'info', 'board', 'boot', 'app_status', 'app_start', 'app_stop',
                     'stream_passive', 'iap_enter', 'runtime_verify', 'runtime_start', 'update_app', 'update_runtime')
 
     def __init__(self, port='', timeout=10, release=None, progress=None):
@@ -86,6 +86,19 @@ class UsbClient:
         except (ValueError, UnicodeError, InvalidResponse):
             row = dict(type='tinyspec.log', version=1, transport='usb', text=raw.decode(errors='replace'))
         self.events.append(row)
+
+    def command(self, op, payload=b''):
+        command_request(op, payload)
+        self.connect()
+        device, _ = backend()
+        try:
+            return self.client.request(op, payload, self.timeout)
+        except device.DeviceStatusError as error:
+            return command_result(op, error.status, b'')
+
+    def update_exchange(self, packet):
+        self.connect()
+        return self.client.request(0x89, packet, self.timeout)
 
     def info(self):
         self.connect()

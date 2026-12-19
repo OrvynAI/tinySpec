@@ -1,3 +1,4 @@
+#include "runtime_flash_measure.h"
 #pragma once
 #include <stdint.h>
 #include "runtime_sensor.h"
@@ -12,7 +13,8 @@
  * sensor_read are synchronous; sensor_cached only copies Runtime data.
  * Log borrows bytes only for the call; USB delivery is best-effort and
  * a full Runtime queue drops logs without blocking the App. Apps must release all resources before return. */
-#define RUNTIME_API_VERSION 0x00010023U
+#include "runtime_ir.h"
+#define RUNTIME_API_VERSION 0x00010035U
 #define RUNTIME_CAP_DISPLAY 1U
 #define RUNTIME_CAP_BOARD 2U
 #define RUNTIME_CAP_SPECTRAL 4U
@@ -53,7 +55,7 @@ typedef struct {
   * of App reads. No ADC, GPIO, delay, heap or I2C in this call. Repeated
   * reads may return the same timestamp. Output unchanged on failure.
   * BUSY means no first sample yet or a transient cache lock.
-  * percentage is explicitly an estimate; see runtime_power.h. */
+  * percentage is explicitly an estimate; API 1.36 appends battery_temp_mc. */
  int32_t (*power_read)(RuntimePowerReading *,uint32_t size);
  /* API 1.8: bounded passive scan (Wi-Fi <=6s, BLE <=13s plus driver
   * init/cleanup). Cooperatively stops; output unchanged on failure.
@@ -111,12 +113,85 @@ typedef struct {
  /* API1.31: read-only, Runtime-owned single-CNN spectrum cache. No I2C. */
  int32_t (*spectrum_cached)(RuntimeSpectrum *,uint32_t size);
  /* API 1.32: persisted device preferences. READ/RESET write output on success;
-  * WRITE validates the whole record, commits NVS before applying. App task only. */
+  * WRITE validates the whole record, commits NVS before applying. App task only.
+  * API 1.39 uses settings v6 with a complete page order. */
  int32_t (*settings_control)(uint32_t op,RuntimeSettings *,uint32_t size);
  /* API1.33: cached independent plant model; focus enables background inference. */
  int32_t (*plant_cached)(RuntimePlant *,uint32_t size);
  void (*plant_focus)(uint32_t enabled);
+ /* API 1.41: device spectrum peak preference, -1 reads and 0/1 persists.
+  * Returns the preference or a negative error. App task only. */
+ int32_t (*spectrum_peak_preference)(int32_t value);
+ /* API 1.42: shared USB, Wi-Fi and BLE queries. App callers supply
+  * an aligned RUNTIME_QUERY_MAX-byte reply buffer. Status uses USB codes. */
+ uint32_t (*query_read)(uint32_t op,const uint8_t *request,uint32_t length,
+                       void *reply,uint32_t capacity,uint32_t *written);
+ /* API 1.43: serialized flash session; CONFIGURE resets and starts.
+  * READ is cached; config may be NULL except for CONFIGURE. */
+ int32_t (*flash_control)(uint32_t op,const RuntimeFlashConfig *,uint32_t config_size,RuntimeFlashReading *,uint32_t size);
+ /* 1.44: replace this App's continuous demand, or queue one frame per
+  * requested source when once=1. Cache reads never start hardware. */
+ void (*sensor_demand)(uint32_t mask,uint32_t once);
+ /* 1.45: App task advertises readiness and takes any queued gesture. */
+ uint32_t (*take_remote_key)(uint32_t ready);
+ /* API 1.47: cached IR waveform and independent page preference. */
+ int32_t (*ir_cached)(RuntimeIrReading *,uint32_t size);
+ int32_t (*ir_preference)(int32_t value);
+ /* API 1.51: publish page status for host inspection. Page selection uses take_remote_key. */
+ void (*publish_app_page)(uint32_t page,uint32_t available);
 } RuntimeApi;
+
+#define RUNTIME_QUERY_FIXED_GAIN 0x52U
+#define RUNTIME_QUERY_FIXED_EXPOSURE 0x54U
+#define RUNTIME_QUERY_POWER 0x65U
+#define RUNTIME_QUERY_CAPABILITIES 0x66U
+#define RUNTIME_QUERY_SETTINGS 0x67U
+#define RUNTIME_QUERY_IR 0x69U
+#define RUNTIME_QUERY_OPCODE_BITMAP_SIZE 32U
+#define RUNTIME_REMOTE_KEY_COMMAND 0x64U
+#define RUNTIME_REMOTE_KEY_CLICK 1U
+#define RUNTIME_REMOTE_KEY_DOUBLE_CLICK 2U
+#define RUNTIME_REMOTE_KEY_LONG_PRESS 3U
+#define RUNTIME_REMOTE_KEY_GESTURES 7U
+/* take_remote_key: bit 0 is readiness, bits 1..13 are available page IDs. */
+#define RUNTIME_REMOTE_PAGE_COMMAND 0x68U
+#define RUNTIME_REMOTE_PAGE_BASE 0x100U
+#define RUNTIME_REMOTE_PAGE_COUNT 13U
+#define SENSOR_NEED_SPECTRUM 1U
+#define SENSOR_NEED_UV 2U
+#define SENSOR_NEED_ALS 4U
+#define SENSOR_NEED_FLICKER 8U
+#define SENSOR_NEED_PLANT 16U
+#define SENSOR_NEED_ALL 31U
+#define SENSOR_NEED_IR 32U
+static inline uint32_t sensor_need_kind(uint32_t kind)
+{
+ switch(kind) {
+ case RUNTIME_SENSOR_SPECTRAL:case RUNTIME_SENSOR_COLOR:return SENSOR_NEED_SPECTRUM;
+ case RUNTIME_SENSOR_UV:return SENSOR_NEED_UV;
+ case RUNTIME_SENSOR_ALS:case RUNTIME_SENSOR_ILLUMINANCE:return SENSOR_NEED_ALS;
+ case RUNTIME_SENSOR_FLICKER:return SENSOR_NEED_FLICKER;
+ default:return 0;
+ }
+}
+
+#define RUNTIME_QUERY_MAX 964U
+#define RUNTIME_COMMAND_MAX 100U
+#define RUNTIME_COMMAND_NETWORK_CREDENTIALS 0x80U
+#define RUNTIME_COMMAND_SETTINGS_WRITE 0x81U
+#define RUNTIME_COMMAND_RECORDER 0x82U
+#define RUNTIME_COMMAND_FLASH 0x83U
+#define RUNTIME_COMMAND_WAVEFORM 0x84U
+#define RUNTIME_COMMAND_NETWORK_STATION 0x85U
+#define RUNTIME_COMMAND_NETWORK_SCAN 0x86U
+#define RUNTIME_COMMAND_APP_LIFECYCLE 0x87U
+#define RUNTIME_COMMAND_DISPLAY_PREFERENCE 0x88U
+#define RUNTIME_COMMAND_APP_UPDATE_USB 0x89U
+#define RUNTIME_COMMAND_LIVE 0x8aU
+#define RUNTIME_COMMAND_FACTORY_CALIBRATION 0x8bU
+#define RUNTIME_COMMAND_RTC 0x8cU
+#define RUNTIME_REMOTE_RECORDER_START 4U
+#define RUNTIME_REMOTE_STA_CONNECT 5U
 
 /* Boot capability only. No I2C, and independent of transient sample errors. */
 static inline int runtime_has_uv(const RuntimeApi *api)

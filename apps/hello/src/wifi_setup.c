@@ -1,3 +1,4 @@
+#include "recorder_start.h"
 #include "wifi_setup.h"
 #include "wifi_portal.h"
 #include "wifi_setup_config.h"
@@ -9,6 +10,7 @@
 #include "status_bar.h"
 #include "app_preferences.h"
 #define NO_SOCKET 0xffffffffU
+#define WEB_ACTIVITY_MS 15000U
 #define AP_NAME WIFI_SETUP_AP_NAME
 #define AP_KEY WIFI_SETUP_AP_KEY
 enum {SETUP_READY,SETUP_CONNECTING,SETUP_CONNECTED,SETUP_FAILED,SETUP_UNSAVED};
@@ -16,14 +18,17 @@ static int web_qr,qr_drawn=-1;
 static int icon_visible;
 static uint32_t icon_at;
 static int visible,opened,target,pending_connect,save_needed,state,dirty,restore_pending,scan_active;
+static int restore_requested;
 static uint32_t scan_at,last_web;
-static char json_bytes[6144];
+static int web_active;
+_Alignas(4) static char json_bytes[6144];
 static const char *response_type="text/html; charset=utf-8";
 static uint32_t listener=NO_SOCKET,client=NO_SOCKET,received,last_status,attempt_at,client_at;
 static char request_bytes[2049],response_header[192];
 static const char *response_body;
 static uint32_t header_length,body_length,sent;
 static int sending;
+static int connect_requested;
 static int recorder_requested,recorder_ready;
 static uint32_t recorder_ready_at,service_now;
 int wifi_setup_take_recorder_start(void)
@@ -52,7 +57,10 @@ static void close_socket(const RuntimeApi *a,uint32_t *slot)
 }
 static void close_client(const RuntimeApi *a)
 {
- recorder_requested=0;
+ if(connect_requested) {
+  connect_requested=0;memset(&credentials,0,sizeof(credentials));
+ }
+ recorder_requested=restore_requested=0;
  close_socket(a,&client);received=sent=0;sending=0;response_body=0;
  memset(request_bytes,0,sizeof(request_bytes));
 }
@@ -60,7 +68,7 @@ static void close_wifi(const RuntimeApi *a)
 {
  close_client(a);close_socket(a,&listener);
  if(opened) {RuntimeWifiRequest r={.op=W_WIFI_CLOSE};RuntimeWifiResponse out;(void)wifi(a,&r,&out);}
- opened=target=pending_connect=save_needed=restore_pending=scan_active=web_qr=0;memset(&credentials,0,sizeof(credentials));
+ opened=target=pending_connect=save_needed=restore_pending=scan_active=web_qr=restore_requested=web_active=0;memset(&credentials,0,sizeof(credentials));
 }
 static void rect(const RuntimeApi *a,int x,int y,unsigned w,unsigned h,uint16_t color)
 {
@@ -146,10 +154,21 @@ void wifi_setup_init(const RuntimeApi *a)
  if(supported(a))close_wifi(a);
  visible=0;state=SETUP_READY;web_qr=0;qr_drawn=-1;
 }
+static void schedule_saved_network(const RuntimeApi *a)
+{
+ if(state!=SETUP_READY && state!=SETUP_FAILED)return;
+ RuntimeWifiRequest request={.op=W_WIFI_SAVED_LIST};
+ RuntimeWifiResponse out={0};
+ if(!wifi(a,&request,&out) && out.ssid_len)restore_pending=1;
+}
 void wifi_setup_enter(const RuntimeApi *a)
 {
+ int entering=!visible;
  visible=1;dirty=1;qr_drawn=-1;
- if(opened) {render(a,1);return;}
+ if(opened) {
+  if(entering)schedule_saved_network(a);
+  render(a,1);return;
+ }
  state=SETUP_READY;web_qr=0;
  if(!supported(a)) {state=SETUP_FAILED;failure_reason=WIRELESS_INVALID;render(a,1);return;}
  close_wifi(a);
@@ -163,26 +182,42 @@ void wifi_setup_enter(const RuntimeApi *a)
  rc=net(a,&nr,&no);if(rc)goto fail;listener=no.socket;
  nr=(RuntimeNetRequest){.op=W_NET_SET_OPTION,.socket=listener,.type=1,.value=1};
  rc=net(a,&nr,&no);if(rc)goto fail;
- nr=(RuntimeNetRequest){.op=W_NET_BIND,.socket=listener,.port=80};
+ const uint16_t http_port=80;
+ nr=(RuntimeNetRequest){.op=W_NET_BIND,.socket=listener,.port=http_port};
  rc=net(a,&nr,&no);if(rc)goto fail;
  nr.op=W_NET_LISTEN;rc=net(a,&nr,&no);if(rc)goto fail;
- /* Keep the AP on its home channel until a phone has found and joined it.
-  * Browser POST /api/scan starts router discovery only after HTTP is usable. */
+ r=(RuntimeWifiRequest){.op=W_WIFI_DISCOVERY,.value=http_port};
+ (void)wifi(a,&r,&out);
  scan_active=restore_pending=0;
- last_web=a->millis();last_status=a->millis()-250;render(a,1);return;
+ schedule_saved_network(a);
+ last_status=a->millis()-250;render(a,1);return;
 fail:
  close_wifi(a);state=SETUP_FAILED;failure_reason=rc;render(a,1);
 }
 void wifi_setup_connect_saved(const RuntimeApi *a)
 {
- if(!opened || !visible || !supported(a) || state==SETUP_CONNECTING ||
+ if(!opened || !visible || !supported(a) || connect_requested || state==SETUP_CONNECTING ||
     state==SETUP_CONNECTED || state==SETUP_UNSAVED)return;
- /* Explicit double-click intent; keep startup on the AP's home channel. */
+ /* A manual retry can stop an in-progress portal scan. */
  if(scan_active) {
   RuntimeWifiRequest r={.op=W_WIFI_SCAN_STOP};RuntimeWifiResponse out;
   if(!wifi(a,&r,&out))scan_active=0;
  }
  restore_pending=1;
+}
+void wifi_setup_reconnect_saved(const RuntimeApi *a)
+{
+ if(!opened || !visible || !supported(a) || connect_requested)return;
+ RuntimeWifiRequest r={.op=W_WIFI_DISCONNECT};RuntimeWifiResponse out={0};
+ (void)wifi(a,&r,&out);
+ state=SETUP_READY;
+ target=pending_connect=save_needed=0;
+ memset(&credentials,0,sizeof(credentials));
+ wifi_setup_connect_saved(a);
+}
+static int recent_web_activity(uint32_t now)
+{
+ return web_active && (uint32_t)(now-last_web)<WEB_ACTIVITY_MS;
 }
 void wifi_setup_leave(const RuntimeApi *a)
 {
@@ -192,7 +227,13 @@ void wifi_setup_leave(const RuntimeApi *a)
  RuntimeWifiRequest r={.op=W_WIFI_AP_CLIENTS};RuntimeWifiResponse out={0};
  int rc=wifi(a,&r,&out);
  /* Query at the transition rather than relying on the last UI poll. */
- if(rc==0 || rc==WIRELESS_LIMIT) {web_qr=out.clients>0;if(!web_qr)close_wifi(a);}
+ if(rc==0 || rc==WIRELESS_LIMIT) {
+  web_qr=out.clients>0;
+  if(!web_qr) {
+   r.op=W_WIFI_STATUS;
+   if(!wifi(a,&r,&out) && (!out.has_ip || !recent_web_activity(a->millis())))close_wifi(a);
+  }
+ }
 }
 void wifi_setup_suspend(const RuntimeApi *a)
 {if(supported(a))close_wifi(a);visible=0;}
@@ -253,6 +294,8 @@ static void live_json(const RuntimeApi *a,int status_only)
 {
  Json j={json_bytes,json_bytes+sizeof(json_bytes)-1,1};
  if(status_only) {network_json(a,&j);finish_json(&j,200);return;}
+ if(a->version>=0x1002c && a->size>=offsetof(RuntimeApi,sensor_demand)+sizeof(a->sensor_demand) && a->sensor_demand)
+  a->sensor_demand(SENSOR_NEED_SPECTRUM|SENSOR_NEED_UV|SENSOR_NEED_ALS|SENSOR_NEED_FLICKER|SENSOR_NEED_PLANT,1);
  RuntimeSensorReading frames[6]={{0}};int errors[6];
  uint32_t kinds[6];unsigned count=0;
  int has_uv=runtime_has_uv(a);
@@ -292,9 +335,33 @@ static void live_json(const RuntimeApi *a,int status_only)
   for(unsigned i=0;i<RUNTIME_SPECTRUM_POINTS;i++){if(i)jtext(&j,",");jnumber(&j,spectrum.values[i]);}
   jtext(&j,"]}");
  } else jtext(&j,"null");
+ jtext(&j,",\"plant\":");
+ RuntimePlant plant={0};
+ if(a->version>=0x10021 && a->size>=offsetof(RuntimeApi,plant_cached)+sizeof(a->plant_cached) &&
+    a->plant_cached && !a->plant_cached(&plant,sizeof(plant)) && (plant.valid&RUNTIME_PLANT_ABSOLUTE)) {
+  jtext(&j,"{\"timestamp_ms\":");jnumber(&j,plant.spectrum.timestamp_ms);
+  jtext(&j,",\"ppfd_milli\":");jnumber(&j,plant.ppfd_milli);
+  jtext(&j,",\"calibration_id\":");jnumber(&j,plant.spectrum.calibration_id);
+  jtext(&j,",\"model_id\":");jnumber(&j,plant.spectrum.model_id);
+  jtext(&j,"}");
+ } else jtext(&j,"null");
  jtext(&j,",\"power\":{\"error\":");jsigned(&j,rc);
  if(!rc) {jtext(&j,",\"battery_mv\":");jnumber(&j,power.battery_mv);jtext(&j,",\"percentage\":");jnumber(&j,power.percentage);jtext(&j,",\"flags\":");jnumber(&j,power.flags);}
  jtext(&j,"},\"network\":");network_json(a,&j);jtext(&j,"}");finish_json(&j,200);
+}
+static void saved_json(const RuntimeApi *a)
+{
+ Json j={json_bytes,json_bytes+sizeof(json_bytes)-1,1};
+ RuntimeWifiRequest r={.op=W_WIFI_SAVED_LIST};RuntimeWifiResponse out={0};
+ jtext(&j,"{\"networks\":[");
+ for(unsigned i=0;i<W_WIFI_SAVED_MAX;i++) {
+  r.index=i;int rc=wifi(a,&r,&out);
+  if(rc==WIRELESS_AGAIN)break;
+  if(rc){reply_typed(503,"{\"message\":\"无法读取已保存网络\"}","application/json");return;}
+  if(i)jtext(&j,",");
+  jstring(&j,out.ssid,out.ssid_len>32?32:out.ssid_len);
+ }
+ jtext(&j,"]}");finish_json(&j,200);
 }
 static void scan_json(const RuntimeApi *a)
 {
@@ -354,54 +421,177 @@ static void recorder_json(const RuntimeApi *a,int route,const uint8_t *s,uint32_
  }
  jtext(&j,"}");finish_json(&j,200);
 }
-static void settings_json(const RuntimeApi *a,int route,const uint8_t *s,const uint8_t *p)
+static void spectrum_peak_json(const RuntimeApi *a,uint8_t enabled)
+{
+ if(app_spectrum_peak_preference(a,enabled)<0)
+  reply_typed(500,"{\"message\":\"设置未保存，请重试\"}","application/json");
+ else reply_typed(200,enabled?"{\"spectrum_peak\":1}":"{\"spectrum_peak\":0}","application/json");
+}
+static void flash_page_json(const RuntimeApi *a,uint8_t enabled)
+{
+ if(app_flash_page_preference(a,enabled?SETTINGS_FLASH_PAGE_SHOW:SETTINGS_FLASH_PAGE_HIDE)<0)
+  reply_typed(500,"{\"message\":\"设置未保存，请重试\"}","application/json");
+ else reply_typed(200,enabled?"{\"flash_page\":1}":"{\"flash_page\":0}","application/json");
+}
+static void settings_json(const RuntimeApi *a,int route,const uint8_t *s,const uint8_t *p,uint32_t pn)
 {
  if(!app_preferences_supported(a)){reply_typed(503,"{\"message\":\"请升级配套 Runtime 后配置\"}","application/json");return;}
  RuntimeSettings settings;
- if(route==13){memcpy(&settings,s,32);memcpy((uint8_t *)&settings+32,p,sizeof(settings)-32);}
+ if(route==13){
+  memcpy(&settings,s,32);
+  memcpy((uint8_t *)&settings+32,p,sizeof(settings)-32);
+  if(settings.show_chromaticity==UINT32_MAX || settings.show_debug==UINT32_MAX || settings.hidden_pages==UINT32_MAX ||
+     settings.boot_confirm==UINT32_MAX || settings.page_order[8]==UINT32_MAX){
+   RuntimeSettings current;
+   if(a->settings_control(SETTINGS_READ,&current,sizeof(current))){
+    reply_typed(500,"{\"message\":\"设置未保存，请重试\"}","application/json");return;
+   }
+   if(settings.show_chromaticity==UINT32_MAX)settings.show_chromaticity=current.show_chromaticity;
+   if(settings.show_debug==UINT32_MAX)settings.show_debug=current.show_debug;
+   if(settings.boot_confirm==UINT32_MAX)settings.boot_confirm=current.boot_confirm;
+   if(settings.hidden_pages==UINT32_MAX)settings.hidden_pages=current.hidden_pages;
+   if(settings.page_order[8]==UINT32_MAX){
+    uint32_t merged[SETTINGS_PAGE_COUNT];
+    unsigned legacy_slot=0;
+    for(unsigned i=0;i<SETTINGS_PAGE_COUNT;i++){
+     unsigned page=current.page_order[i];
+     merged[i]=page<SETTINGS_LEGACY_PAGE_COUNT?settings.page_order[legacy_slot++]:page;
+    }
+    memcpy(settings.page_order,merged,sizeof(merged));
+   }
+  }
+ }
+ const unsigned settings_tail=sizeof(settings)-32;
+ int32_t ir_page=app_ir_preference(a,-1);
+ int write_ir=route==13 && pn>settings_tail && p[settings_tail]!=UINT8_MAX;
+ int write_layout=route==13 && pn==settings_tail+4;
+ int32_t layout=app_page_layout(a,SETTINGS_PAGE_LAYOUT_READ,0);
+ int32_t blue_hidden=app_blue_page_supported(a)?app_blue_page_hidden(a):-1;
+ int32_t flash_page=app_flash_page_preference(a,SETTINGS_FLASH_PAGE_READ);
+ unsigned analysis=write_layout?p[settings_tail+3]:0;
+ if(write_layout && (layout<0 || ((analysis&1) && blue_hidden<0) || ((analysis&2) && flash_page<0))){
+  reply_typed(503,"{\"message\":\"页面设置不可用\"}","application/json");return;
+ }
+ if(write_ir && ir_page<0){
+  reply_typed(503,"{\"message\":\"红外页面设置不可用\"}","application/json");return;
+ }
  int e=a->settings_control(route==13?SETTINGS_WRITE:route==14?SETTINGS_RESET:SETTINGS_READ,&settings,sizeof(settings));
  if(e){reply_typed(500,"{\"message\":\"设置未保存，请重试\"}","application/json");return;}
+ if(ir_page>=0 && (route==14 || write_ir)) {
+  ir_page=app_ir_preference(a,route==14?IR_PAGE_DEFAULT:p[settings_tail]);
+  if(ir_page<0){reply_typed(500,"{\"message\":\"红外页面设置未保存，请重试\"}","application/json");return;}
+ }
+ if(write_layout){
+  uint32_t next_layout=p[settings_tail+1]|((uint32_t)p[settings_tail+2]<<8);
+  if((blue_hidden>=0 && (unsigned)!blue_hidden!=(analysis&1) &&
+      a->settings_control(analysis&1?SETTINGS_BLUE_PAGE_SHOW:SETTINGS_BLUE_PAGE_HIDE,NULL,0)<0) ||
+     (flash_page>=0 && flash_page!=(int32_t)((analysis>>1)&1) &&
+      app_flash_page_preference(a,analysis&2?SETTINGS_FLASH_PAGE_SHOW:SETTINGS_FLASH_PAGE_HIDE)<0) ||
+     app_page_layout(a,SETTINGS_PAGE_LAYOUT_WRITE,next_layout)<0){
+   reply_typed(500,"{\"message\":\"设置未保存，请重试\"}","application/json");return;
+  }
+ }
  Json j={json_bytes,json_bytes+sizeof(json_bytes)-1,1};
- jtext(&j,"{\"version\":3,\"has_uv\":");jtext(&j,runtime_has_uv(a)?"true":"false");
+ jtext(&j,"{\"version\":");jnumber(&j,settings.version);jtext(&j,",\"has_uv\":");jtext(&j,runtime_has_uv(a)?"true":"false");
  jtext(&j,",\"battery_percent\":");jnumber(&j,settings.battery_percent);
+ int32_t spectrum_peak=app_spectrum_peak_preference(a,route==14?0:-1);
+ if(route==14 && spectrum_peak<0){
+  reply_typed(500,"{\"message\":\"设置未保存，请重试\"}","application/json");return;
+ }
+ if(route==14 && app_blue_page_hidden(a)==1 &&
+    a->settings_control(SETTINGS_BLUE_PAGE_SHOW,NULL,0)<0){
+  reply_typed(500,"{\"message\":\"设置未保存，请重试\"}","application/json");return;
+ }
+ flash_page=app_flash_page_preference(a,SETTINGS_FLASH_PAGE_READ);
+ if(route==14 && flash_page==1){
+  flash_page=app_flash_page_preference(a,SETTINGS_FLASH_PAGE_HIDE);
+  if(flash_page<0){reply_typed(500,"{\"message\":\"设置未保存，请重试\"}","application/json");return;}
+ }
+ if(flash_page>=0){jtext(&j,",\"flash_page\":");jnumber(&j,flash_page);}
  jtext(&j,",\"blue_percent\":");jnumber(&j,settings.blue_percent);
+ jtext(&j,",\"spectrum_peak\":");jnumber(&j,spectrum_peak==1);
  jtext(&j,",\"backlight_auto\":");jnumber(&j,settings.backlight_auto);
  jtext(&j,",\"manual_permille\":");jnumber(&j,settings.manual_permille);
  jtext(&j,",\"idle_timeout_s\":");jnumber(&j,settings.idle_timeout_s);
  jtext(&j,",\"start_page\":");jnumber(&j,settings.start_page);
+ layout=app_page_layout(a,SETTINGS_PAGE_LAYOUT_READ,0);
+ if(layout>=0){
+  unsigned order[SETTINGS_ALL_PAGE_COUNT];
+  app_page_order(&settings,ir_page,layout,order);
+  jtext(&j,",\"page_rotation\":[");
+  for(unsigned i=0;i<SETTINGS_ALL_PAGE_COUNT;i++){if(i)jtext(&j,",");jnumber(&j,order[i]);}
+  jtext(&j,"],\"has_plant\":");jtext(&j,a->plant_focus && a->plant_cached?"true":"false");
+  jtext(&j,",\"startup_page\":");jnumber(&j,app_start_page(a,&settings));
+  if(app_blue_page_supported(a)){
+   jtext(&j,",\"blue_page\":");jnumber(&j,app_blue_page_hidden(a)==0);
+  }
+ }
  jtext(&j,",\"double_click_record\":");jnumber(&j,settings.double_click_record);
  jtext(&j,",\"hold_window_ms\":");jnumber(&j,settings.hold_window_ms);
  jtext(&j,",\"language\":");jnumber(&j,settings.language);
  jtext(&j,",\"ra_source\":");jnumber(&j,settings.ra_source);
+ jtext(&j,",\"show_chromaticity\":");jnumber(&j,settings.show_chromaticity);
+ jtext(&j,",\"show_debug\":");jnumber(&j,settings.show_debug);
+ jtext(&j,",\"boot_confirm\":");jnumber(&j,settings.boot_confirm);
+ jtext(&j,",\"hidden_pages\":");jnumber(&j,settings.hidden_pages);
+ if(ir_page>=0){jtext(&j,",\"ir_page\":");jnumber(&j,(uint32_t)ir_page);}
  jtext(&j,",\"page_order\":[");
- for(unsigned i=0;i<8;i++){if(i)jtext(&j,",");jnumber(&j,settings.page_order[i]);}
+ for(unsigned i=0;i<SETTINGS_PAGE_COUNT;i++){if(i)jtext(&j,",");jnumber(&j,settings.page_order[i]);}
  jtext(&j,"]}");finish_json(&j,200);
 }
 static void handle_request(const RuntimeApi *a)
 {
- uint8_t ssid[32]={0},password[64]={0};uint32_t sn=0,pn=0;
+ uint8_t ssid[32]={0},password[WIFI_PORTAL_FORM_TAIL]={0};uint32_t sn=0,pn=0;
  int parsed=wifi_portal_parse(request_bytes,received,ssid,&sn,password,&pn);
  if(parsed==0 && received<2048)return;
  if(parsed==1)reply_typed(200,wifi_portal_page,"text/html; charset=utf-8");
- else if(parsed==7)reply_typed(200,wifi_portal_css,"text/css; charset=utf-8");
+ else if(parsed==7)reply_bytes(200,wifi_portal_css,wifi_portal_css_size,"text/css; charset=utf-8",1);
  else if(parsed==8)reply_bytes(200,wifi_portal_js,wifi_portal_js_size,"text/javascript; charset=utf-8",1);
  else if(parsed==5 || parsed==6)live_json(a,parsed==6);
  else if(parsed>=9 && parsed<=11)recorder_json(a,parsed,ssid,sn,password,pn);
- else if(parsed>=12 && parsed<=14)settings_json(a,parsed,ssid,password);
+ else if(parsed==16)spectrum_peak_json(a,ssid[0]);
+ else if(parsed==18)flash_page_json(a,ssid[0]);
+ else if(parsed==19)saved_json(a);
+ else if(parsed==20) {
+  RuntimeWifiRequest r={.op=W_WIFI_SAVED_DELETE,.ssid_len=sn};RuntimeWifiResponse out={0};
+  memcpy(r.ssid,ssid,sn);
+  int rc=wifi(a,&r,&out);
+  if(rc)reply_typed(409,"{\"message\":\"删除失败，请稍后重试\"}","application/json");
+  else saved_json(a);
+ }
+ else if(parsed==21) {
+  if(state==SETUP_CONNECTING || state==SETUP_CONNECTED || state==SETUP_UNSAVED)
+   reply_typed(409,"{\"message\":\"设备已连接或正在连接\"}","application/json");
+  else {
+   if(scan_active) {
+    RuntimeWifiRequest r={.op=W_WIFI_SCAN_STOP};RuntimeWifiResponse out;
+    if(!wifi(a,&r,&out))scan_active=0;
+   }
+   restore_requested=1;
+   reply_typed(202,"{\"message\":\"正在连接已保存网络\"}","application/json");
+  }
+ }
+ else if(parsed==17) {
+  uint32_t length=0,status=7;
+  uint8_t args[RUNTIME_COMMAND_MAX];
+  for(unsigned i=1;i<sn;i++)args[i-1]=i<32?ssid[i]:password[i-32];
+  if(a->query_read)
+   status=a->query_read(ssid[0],args,sn-1,json_bytes+4,sizeof(json_bytes)-4,&length);
+  memset(args,0,sizeof(args));
+  json_bytes[0]=3;json_bytes[1]=(char)ssid[0];json_bytes[2]=(char)status;json_bytes[3]=0;
+  /* A completed synchronous exposure may take longer than the request
+   * receive deadline. Give the already prepared reply a fresh send window. */
+  client_at=a->millis();
+  reply_bytes(200,json_bytes,length+4,"application/octet-stream",0);
+ }
+ else if(parsed>=12 && parsed<=14)settings_json(a,parsed,ssid,password,pn);
  else if(parsed==15) {
   if(recorder_ready){reply_typed(409,"{\"message\":\"自动监测已排队启动\"}","application/json");return;}
-  if(a->version<0x10017 || a->size<offsetof(RuntimeApi,recorder_control)+sizeof(a->recorder_control) || !a->recorder_control)
-   reply_typed(503,"{\"message\":\"请升级 Runtime\"}","application/json");
-  else {
-   RuntimePowerReading power={0};
-   if(!a->power_read || a->power_read(&power,sizeof(power)) || (power.flags&RUNTIME_POWER_USB)) {
-    reply_typed(409,"{\"message\":\"请使用电池供电并拔除 Type-C 后再启动自动监测\"}","application/json");return;
-   }
-   RuntimeRecorderRequest request={.op=RECORDER_STATUS};RuntimeRecorderResponse out={0};
-   int e=a->recorder_control(&request,sizeof(request),&out,sizeof(out));
-   if(e || !out.capacity)reply_typed(409,"{\"message\":\"记录区不可用，请先检查记录状态\"}","application/json");
-   else {recorder_requested=1;reply_typed(202,"{\"message\":\"即将熄屏启动自动监测，热点会断开；按键或接入 Type-C 退出\"}","application/json");}
-  }
+  const int check=recorder_start_check(a);
+  if(check==2)reply_typed(503,"{\"message\":\"请升级 Runtime\"}","application/json");
+  else if(check==4)reply_typed(409,"{\"message\":\"请使用电池供电并拔除 Type-C 后再启动自动监测\"}","application/json");
+  else if(check)reply_typed(409,"{\"message\":\"记录区不可用，请先检查记录状态\"}","application/json");
+  else {recorder_requested=1;reply_typed(202,"{\"message\":\"即将熄屏启动自动监测，热点会断开；按键或接入 Type-C 退出\"}","application/json");}
  }
  else if(parsed==3)scan_json(a);
  else if(parsed==4) {
@@ -412,12 +602,21 @@ static void handle_request(const RuntimeApi *a)
   reply_typed(rc?409:202,rc?"{\"message\":\"正在连接网络，请稍后扫描；也可手动填写\"}":"{\"scanning\":true}","application/json; charset=utf-8");
  }
  else if(parsed==2) {
-  memset(&credentials,0,sizeof(credentials));credentials.op=W_WIFI_CONNECT;
-  memcpy(credentials.ssid,ssid,sn);credentials.ssid_len=sn;memcpy(credentials.password,password,pn);credentials.password_len=pn;
-  RuntimeWifiRequest r={.op=W_WIFI_SCAN_STOP};RuntimeWifiResponse out;(void)wifi(a,&r,&out);
-  scan_active=restore_pending=0;r.op=W_WIFI_DISCONNECT;(void)wifi(a,&r,&out);
-  pending_connect=target=save_needed=1;state=SETUP_CONNECTING;attempt_at=a->millis();dirty=1;
-  reply_typed(202,"{\"message\":\"已提交，正在连接；取得 IP 后自动保存\"}","application/json; charset=utf-8");
+  RuntimeWifiRequest check={.op=W_WIFI_SAVED_CHECK,.ssid_len=sn};RuntimeWifiResponse checked={0};
+  memcpy(check.ssid,ssid,sn);
+  int capacity=wifi(a,&check,&checked);
+  if(capacity==WIRELESS_LIMIT)
+   reply_typed(409,"{\"message\":\"已保存 3 个网络，请先删除一个\"}","application/json");
+  else if(capacity)
+   reply_typed(503,"{\"message\":\"无法读取已保存网络\"}","application/json");
+  else if(state==SETUP_CONNECTING && save_needed)
+   reply_typed(409,"{\"message\":\"正在连接，请稍候\"}","application/json; charset=utf-8");
+  else {
+   memset(&credentials,0,sizeof(credentials));credentials.op=W_WIFI_CONNECT;
+   memcpy(credentials.ssid,ssid,sn);credentials.ssid_len=sn;memcpy(credentials.password,password,pn);credentials.password_len=pn;
+   connect_requested=1;
+   reply_typed(202,"{\"message\":\"已提交，正在连接；取得 IP 后自动保存\"}","application/json; charset=utf-8");
+  }
  } else reply_typed(parsed<0?-parsed:413,"{\"message\":\"请求无效：SSID 1–32 字节，密码为空或 8–63 个 ASCII 字符\"}","application/json; charset=utf-8");
  memset(password,0,sizeof(password));
 }
@@ -427,7 +626,7 @@ static void serve(const RuntimeApi *a)
  RuntimeNetRequest r={0};RuntimeNetResponse out;
  if(client==NO_SOCKET) {
   r.op=W_NET_ACCEPT;r.socket=listener;
-  if(!net(a,&r,&out)) {last_web=a->millis();client=out.socket;client_at=a->millis();received=sent=0;sending=0;}
+  if(!net(a,&r,&out)) {last_web=client_at=a->millis();web_active=1;client=out.socket;received=sent=0;sending=0;}
   return;
  }
  if((uint32_t)(a->millis()-client_at)>=5000) {close_client(a);return;}
@@ -444,8 +643,17 @@ static void serve(const RuntimeApi *a)
   if(rc || !out.length || out.length>size) {close_client(a);return;}
   sent+=out.length;
   if(sent==header_length+body_length){
+   int start_connect=connect_requested;
+   connect_requested=0;
    if(recorder_requested){recorder_ready=1;recorder_ready_at=a->millis();}
+   if(restore_requested){restore_requested=0;restore_pending=1;}
    close_client(a);
+   if(start_connect) {
+    RuntimeWifiRequest wr={.op=W_WIFI_SCAN_STOP};RuntimeWifiResponse wo;
+    (void)wifi(a,&wr,&wo);wr.op=W_WIFI_DISCONNECT;(void)wifi(a,&wr,&wo);
+    scan_active=restore_pending=0;
+    pending_connect=target=save_needed=1;state=SETUP_CONNECTING;attempt_at=a->millis();dirty=1;
+   }
   }
  } else {
   r.op=W_NET_RECEIVE;r.length=2048-received;if(r.length>512)r.length=512;
@@ -463,38 +671,44 @@ void wifi_setup_poll(const RuntimeApi *a)
  draw_wifi_icon(a,0);
  if(!opened || !supported(a) || a->should_stop())return;
  serve(a);
+ /* Keep the radio state intact while the acknowledgement is partially sent. */
+ if(connect_requested || restore_requested)return;
  uint32_t now=a->millis();
  if((uint32_t)(now-last_status)>=250) {
   last_status=now;
+  if(!recent_web_activity(now))web_active=0;
+  int ap_clients=-1;
   {
    RuntimeWifiRequest clients={.op=W_WIFI_AP_CLIENTS};RuntimeWifiResponse response={0};
    int rc=wifi(a,&clients,&response);
    if(rc==0 || rc==WIRELESS_LIMIT) {
     int next=response.clients>0;
-    if(!visible && !next) {close_wifi(a);return;}
+    ap_clients=next;
     if(next!=web_qr){web_qr=next;dirty=1;}
    }
   }
   RuntimeWifiRequest r={.op=W_WIFI_STATUS};RuntimeWifiResponse out;
   if(!wifi(a,&r,&out)) {
+   if(!visible && !ap_clients && (!out.has_ip || !web_active)) {close_wifi(a);return;}
    if(scan_active && (!out.scanning || (uint32_t)(now-scan_at)>=8000)) {
     if(out.scanning){r.op=W_WIFI_SCAN_STOP;(void)wifi(a,&r,&out);}
     scan_active=0;
    }
-   if(restore_pending && !scan_active) {restore_pending=0;restore(a);return;}
+   if(restore_pending && !scan_active && !out.scanning && !out.connected) {restore_pending=0;restore(a);return;}
    if(target && !pending_connect && out.has_ip) {
+    if(memcmp(station_ip,out.ip,4)) {memcpy(station_ip,out.ip,4);dirty=1;}
     if(state!=SETUP_CONNECTED && state!=SETUP_UNSAVED) {
-     memcpy(station_ip,out.ip,4);state=SETUP_CONNECTED;
+     state=SETUP_CONNECTED;
      if(save_needed) {r.op=W_WIFI_SAVE_NETWORK;if(wifi(a,&r,&out))state=SETUP_UNSAVED;save_needed=0;}
      dirty=1;
     }
-   } else if(state==SETUP_CONNECTING && (uint32_t)(now-attempt_at)>=20000) {
+   } else if(state==SETUP_CONNECTING && (uint32_t)(now-attempt_at)>=(save_needed?20000:30000)) {
     state=SETUP_FAILED;failure_reason=out.reason?out.reason:WIRELESS_AGAIN;dirty=1;
-    r.op=W_WIFI_DISCONNECT;(void)wifi(a,&r,&out);pending_connect=0;memset(&credentials,0,sizeof(credentials));
+    r.op=W_WIFI_DISCONNECT;(void)wifi(a,&r,&out);target=pending_connect=save_needed=0;memset(&credentials,0,sizeof(credentials));
    } else if(pending_connect && !out.connected) {
     int rc=wifi(a,&credentials,&out);
     if(!rc) {pending_connect=0;memset(&credentials,0,sizeof(credentials));}
-    else if(rc!=WIRELESS_BUSY) {pending_connect=0;state=SETUP_FAILED;failure_reason=rc;dirty=1;memset(&credentials,0,sizeof(credentials));}
+    else if(rc!=WIRELESS_BUSY) {target=pending_connect=save_needed=0;state=SETUP_FAILED;failure_reason=rc;dirty=1;memset(&credentials,0,sizeof(credentials));}
    } else if((state==SETUP_CONNECTED || state==SETUP_UNSAVED) && !out.connected) {state=SETUP_FAILED;failure_reason=out.reason;dirty=1;}
   }
  }
@@ -502,4 +716,7 @@ void wifi_setup_poll(const RuntimeApi *a)
 }
 
 int wifi_setup_is_active(const RuntimeApi *a)
-{return opened && (web_qr || (visible && (uint32_t)(a->millis()-last_web)<15000));}
+{
+ /* Outside setup, keep polling until the radio has actually been closed. */
+ return opened && (!visible || web_qr || recent_web_activity(a->millis()));
+}

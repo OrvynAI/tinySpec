@@ -10,3 +10,5 @@ void wifi_setup_shutdown(const RuntimeApi *api);
 int wifi_setup_is_active(const RuntimeApi *api);
 /* Dequeued only after the start response was sent in full. */
 int wifi_setup_take_recorder_start(void);
+
+void wifi_setup_reconnect_saved(const RuntimeApi *);

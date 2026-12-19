@@ -15,49 +15,32 @@ tinyspec capabilities --transport usb
 
 也可以不安装Python包，直接 `python3 tools/control.py ...`。在完整内部工程中使用此方式；旧 `tools/tinyspec.py scan/read` 保持兼容，标定控制台仍只用蓝牙，未增加USB入口或回退。
 
-| 操作 | BLE | Wi-Fi | Type-C / USB |
-| --- | --- | --- | --- |
-| 发现 | 扫描tinySpec广播；多个匹配时拒绝隐式选择 | 指定设备IP；不做局域网扫描 | 枚举Espressif USB候选，连接后校验产品/契约 |
-| 测量 | 6类缓存测量、连续读取、频闪波形 | 实时快照、6类缓存测量、401点相对谱（有效时） | 被动接收App的传感器日志事件，无主动采集RPC |
-| 控制 | 标定背光租约（0..1000/query/release） | 设置读取/合并写入/重置；配网与扫描 | App状态/启动/停止；板级/启动诊断 |
-| 设备记录 | 未提供 | 配置、状态、分页读取、启动 | 未提供记录读取命令 |
-| 更新 | 未实现 | 未实现 | App安装、IAP升级Runtime、校验与启动 |
+Runtime API 1.49 及 hello v126 支持三端公共命令。USB、Wi-Fi（设备热点或局域网）、BLE 使用相同的 CLI 子命令和参数。链路发现方式分别为 USB 枚举、设备 IP 或 DNS-SD、BLE 广播。运行公共查询前需先启用相应的无线连接页。
 
-`capabilities`描述主机客户端已实现的操作，不代表某台设备此刻具备该能力；实际设备仍可能返回不支持/无传感器/未就绪。Wi-Fi和蓝牙不能远程打开设备上尚未启用的无线服务，先在设备上进入相应连接页。两种业务通道按官方App当前切换策略使用，不承诺并行保持连接。
+| 操作 | CLI |
+| --- | --- |
+| 设备、主板、启动、App | `info`、`board`、`boot`、`app status/start/stop` |
+| 采集与诊断 | `read`、`stream`、`live`、`waveform`、`backlight`、`flash read/start/stop/reset/configure` |
+| 持久设置 | `settings get/set/reset` |
+| 配网 | `network status/scan/scan-results/save/connect/restore/forget` |
+| 自主记录 | `recorder status/configure/read/start` |
+| App 安装 | `update app --package hello.xapp` |
+| 原始公共操作 | `command --op 0x66`，可选 `--hex` 指定二进制参数 |
 
 ```sh
-# 蓝牙：扫描后用地址（macOS为UUID）选择，多个同名设备时不要只用名称
-tinyspec scan --transport ble
-tinyspec read --transport ble --device DEVICE_ADDRESS --kind spectral
-tinyspec stream --transport ble --device DEVICE_ADDRESS --kind color --count 10 --interval 1
-tinyspec waveform --transport ble --device DEVICE_ADDRESS
-tinyspec backlight --transport ble --device DEVICE_ADDRESS --value query
-
-# Wi-Fi：先连接设备热点，或使用设备所在局域网IP
-tinyspec info --transport wifi --host 192.168.4.1
-tinyspec live --transport wifi --host 192.168.4.1
-tinyspec read --transport wifi --kind spectral
-tinyspec stream --transport wifi --kind color --count 10
-tinyspec settings get --transport wifi
-tinyspec settings set --transport wifi --json-file changes.json
-tinyspec network scan --transport wifi
-tinyspec network scan-results --transport wifi
-tinyspec network connect --transport wifi --ssid 'My Wi-Fi'
-tinyspec recorder status --transport wifi
-tinyspec recorder configure --transport wifi --interval-s 30 --flush-samples 4
-tinyspec recorder read --transport wifi --batch 0 --row 0
-
-# USB：管理和被动测量事件，stream要求官方App正在运行
-tinyspec scan --transport usb
-tinyspec info --transport usb --port /dev/cu.usbmodemXXXX
-tinyspec board --transport usb --port /dev/cu.usbmodemXXXX
-tinyspec app status --transport usb --port /dev/cu.usbmodemXXXX
-tinyspec stream --transport usb --port /dev/cu.usbmodemXXXX --kind spectral --count 10
+tinyspec network save --transport usb --ssid 'My Wi-Fi'
+tinyspec network restore --transport usb
+tinyspec network status --transport usb
+tinyspec settings set --transport wifi --host 192.168.4.1 --json-file changes.json
+tinyspec recorder read --transport ble --device DEVICE_ADDRESS --batch 0 --row 0
+tinyspec update app --transport wifi --host 192.168.4.1 --package hello.xapp
 ```
 
-`changes.json`例如 `{"manual_permille":500,"backlight_auto":0}`。设置工具先读当前记录，保留页面排序、Ra来源、语言等未修改字段，再提交完整表单；设备做最终校验和持久化。配置写入不自动重试。`network connect`通过不回显的交互提示输入密码；脚本可用 `--password-env VARIABLE_NAME`，避免将密码放到命令行参数。当前设备HTTP是明文局域网接口，不提供TLS。
+`network save` 只保存。`network connect` 先保存，再请求连接（API 1.52 优先尝试最近保存的网络，失败后尝试其他已保存网络）。最多保存三组，同名更新，新增第四组前需在设备网页删除一组；`network forget` 清除全部凭据。通过不回显的提示输入密码，或用 `--password-env VARIABLE_NAME` 从环境读取。用 `network status` 分别检查 `saved`、`connected` 和 `has_ip`。设备 HTTP 使用明文传输。BLE 请求切换到 Wi-Fi 后会断开，可改用 USB 或新 Wi-Fi 地址查看结果。
 
-`recorder read`返回原始页及 `next_batch/next_row/done`，按返回游标继续读取。配置间隔为5..86400秒，flush_samples为1..8。`tinyspec recorder start --transport wifi`会请求熄屏记录，热点随后断开；设备要求电池供电且拔除Type-C，按键或接入Type-C退出。若POST超时，不应假定命令失败后重复提交。
+`changes.json` 例如 `{"manual_permille":500,"backlight_auto":0}`。客户端先读取设置，再把合并后的完整记录交给 Runtime 校验和保存。记录下载用 `next_batch`、`next_row` 和 `done` 翻页，配置间隔为 5–86400 秒、每批 1–8 条。自主记录启动要求电池供电并拔除 Type-C，随后关闭无线。
+
+Python 端 `UsbClient.command(op, payload)`、`WifiClient.command(op, payload)` 和异步 `BleClient.command(op, payload)` 使用相同参数和返回数据。状态码和参数定义见 [Runtime SDK API](SDK_API.md)。
 
 ## USB更新和恢复
 
@@ -102,8 +85,6 @@ Wi-Fi和USB接口为同步调用；BLE为异步调用。USB客户端同一时间
 
 ## 输出与数据语义
 
-命令成功退出0，错误退出1，Ctrl-C退出130。stdout为JSON Lines，进度和诊断为stderr。统一传感器记录为 `type=tinyspec.sensor, version=1, transport, device, observed_at, kind, error`；成功时带 `timestamp_ms/integration_us/gain_milli/flags/values`。保留设备原始单位、标志和有符号错误码；错误记录不携带可误认为有效的新读数。observed_at是电脑时间，timestamp_ms是设备启动后的时间，两者不能混用。BLE/Wi-Fi的read读取缓存，不能理解为触发一次新曝光。
+命令成功退出0，错误退出1，Ctrl-C退出130。stdout为JSON Lines，进度和诊断为stderr。统一传感器记录为 `type=tinyspec.sensor, version=1, transport, device, observed_at, kind, error`；成功时带 `timestamp_ms/integration_us/gain_milli/flags/values`。保留设备原始单位、标志和有符号错误码；错误记录不携带可误认为有效的新读数。observed_at是电脑时间，timestamp_ms是设备启动后的时间，两者不能混用。公共 read 申请相应采集窗口并返回最近缓存。通过时间戳判断读数新鲜度。
 
-BLE/Wi-Fi的stream按kind/error/timestamp去重，count是输出条数，0为持续运行；超过timeout未出现新时间戳会报错，不把旧缓存反复保存成新测量。单次read仍可能读到旧缓存，调用方须判断时效。USB数据流为 `acquisition=passive_app_log`，依赖App日志且可能丢包；本机事件队列溢出时报告dropped_events，无法检测设备日志队列里已经丢失的事件。不要把并行启动当作硬件同步曝光。
-
-普通命令返回 `tinyspec.result` 包装原始数据，错误返回 `tinyspec.error`。波形、完整Wi-Fi快照、设备记录页保持各自结构，不把原始光谱通道、相对SPD、频闪波形混为一种values单位。`read --transport usb`及无线更新明确返回unsupported，不能静默换通道。
+三端 CLI 的 `stream` 对缓存时间戳去重。USB Python 客户端还提供被动 App 日志流。日志依赖运行中的 App，队列溢出可能丢帧。

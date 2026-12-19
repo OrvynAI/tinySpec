@@ -5,24 +5,83 @@
 #include "sensor_telemetry.h"
 #include "spectrum_display.h"
 #include "auto_backlight.h"
+#include "recorder_start.h"
+#include "rtc_model.h"
 #include <stddef.h>
 #include "app_preferences.h"
+#define BOOT_CLOCK_DURATION_MS 5000U
 #define MULTI_CLICK_GAP_MS 350U
 #define GLASS_DOUBLE_CLICK_GAP_MS 450U
 #define STANDBY_CLICK_GAP_MS 650U
 #define PAGE_LONG_PRESS_MS 800U
 #define STANDBY_LONG_PRESS_MS 1500U
+#define REMOTE_CLICK_MS 100U
+#define REMOTE_CLICK_GAP_MS 120U
+#define REMOTE_LONG_MS (PAGE_LONG_PRESS_MS+200U)
+/* FLASH_STOP shares the sensor lock. Never wait for it in key handling. */
+static int flash_stop_pending;
+static void page_demand(const RuntimeApi *api,unsigned page,int automatic,int blank)
+{
+ if(api->version<0x1002c || api->size<offsetof(RuntimeApi,sensor_demand)+sizeof(api->sensor_demand) ||
+    !api->sensor_demand)return;
+ unsigned mask=0;
+ if(!blank && page!=APP_PAGE_FLASH) {
+  switch(page) {
+  case 0:case 1:case 2:case 7:case APP_PAGE_BLUE_LIGHT:mask=SENSOR_NEED_SPECTRUM;break;
+  case 4:mask=SENSOR_NEED_UV;break;
+  case 5:mask=SENSOR_NEED_FLICKER;break;
+  case 8:mask=SENSOR_NEED_PLANT|SENSOR_NEED_UV;break;
+  case APP_PAGE_IR:mask=SENSOR_NEED_IR;break;
+  case 9:mask=SENSOR_NEED_SPECTRUM|SENSOR_NEED_UV;break;
+  }
+  if(automatic) {
+   if(runtime_has_uv(api))mask|=SENSOR_NEED_ALS;
+   else if(page!=5 && page!=APP_PAGE_IR)mask|=SENSOR_NEED_SPECTRUM;
+  }
+ }
+ api->sensor_demand(mask,0);
+}
+static void poll_flash_stop(const RuntimeApi *api)
+{
+ if(!flash_stop_pending || api->should_stop())return;
+ RuntimeFlashReading f;
+ flash_stop_pending=api->flash_control(FLASH_STOP,0,0,&f,sizeof(f))==RUNTIME_SENSOR_BUSY;
+}
 static void focus_page(const RuntimeApi *api,unsigned page)
 {
+ flash_stop_pending=page!=APP_PAGE_FLASH && api->version>=0x1002b &&
+  api->size>=offsetof(RuntimeApi,flash_control)+sizeof(api->flash_control) && api->flash_control;
+ poll_flash_stop(api);
  if(api->version>=0x10021 && api->size>=offsetof(RuntimeApi,plant_focus)+sizeof(api->plant_focus) && api->plant_focus)api->plant_focus(page==8);
  if(api->version>=0x10012 &&
     api->size>=offsetof(RuntimeApi,flicker_focus)+sizeof(api->flicker_focus) && api->flicker_focus)
-  api->flicker_focus(page==5);
+  api->flicker_focus(page==5 && api->version<0x1002c);
 }
 static void enter_connection_page(const RuntimeApi *api,unsigned page)
 {
  if(page==3) {ble_console_shutdown(api);wifi_setup_enter(api);}
  else {wifi_setup_shutdown(api);ble_console_enter(api);}
+}
+static void navigate_page(const RuntimeApi *api,unsigned from,unsigned to,int save_sleep_state)
+{
+ spectrum_hold_cancel();
+ if(from==3)wifi_setup_leave(api);
+ if(from==6)ble_console_leave(api);
+ focus_page(api,to);
+ if(save_sleep_state && api->save_sleep_state)api->save_sleep_state(to);
+ if(to==3 || to==6)enter_connection_page(api,to);
+ else spectrum_display_show(api,to);
+}
+static unsigned remote_page_mask(const RuntimeApi *api,const RuntimeSettings *preferences)
+{
+ unsigned available=0;
+ for(unsigned page=0;page<RUNTIME_REMOTE_PAGE_COUNT;page++) {
+  if(page==3 || page==6) {
+   if((page==3 && (api->capabilities&RUNTIME_CAP_WIFI)) ||
+      (page==6 && (api->capabilities&RUNTIME_CAP_BLE) && api->ble_control))available|=1U<<page;
+  } else if(app_page_visible(api,preferences,page))available|=1U<<page;
+ }
+ return available;
 }
 static void switch_connection_tab(const RuntimeApi *api,unsigned *page)
 {
@@ -31,10 +90,87 @@ static void switch_connection_tab(const RuntimeApi *api,unsigned *page)
  if(api->version>=0x10010 && api->size>=offsetof(RuntimeApi,save_sleep_state)+sizeof(api->save_sleep_state) && api->save_sleep_state)
   api->save_sleep_state(*page);
 }
+typedef enum {
+ BOOT_CLOCK_SKIP=0,
+ BOOT_CLOCK_START=1,
+ BOOT_CLOCK_SLEEP_BLANK=2,
+ BOOT_CLOCK_STOP=3
+} BootClockResult;
+static uint32_t boot_le32(const uint8_t *p)
+{
+ return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24);
+}
+static BootClockResult boot_clock_gate(const RuntimeApi *api,int calibration_resume)
+{
+ if(calibration_resume || !api->display_draw || !(api->capabilities&RUNTIME_CAP_DISPLAY))return BOOT_CLOCK_SKIP;
+ if(api->version<0x1002a || api->size<offsetof(RuntimeApi,query_read)+sizeof(api->query_read) || !api->query_read)
+  return BOOT_CLOCK_SKIP;
+ uint32_t reply_words[RUNTIME_QUERY_MAX/4];
+ uint8_t *reply=(uint8_t *)reply_words;
+ uint32_t written=0;
+ uint8_t req=0;
+ if(api->query_read(RUNTIME_COMMAND_RTC,&req,1,reply,RUNTIME_QUERY_MAX,&written)!=0 || written!=56)
+  return BOOT_CLOCK_SKIP;
+ uint32_t version=boot_le32(reply),valid=boot_le32(reply+4),sources=boot_le32(reply+8);
+ if(version!=1 || !(sources&RTC_APP_BOOT_SCREEN))return BOOT_CLOCK_SKIP;
+ int64_t base_utc_ms=0;
+ if(valid==1) {
+  uint64_t lo=boot_le32(reply+16),hi=boot_le32(reply+20);
+  base_utc_ms=(int64_t)(lo|(hi<<32));
+ }
+ int32_t tz_min=RTC_DEFAULT_TZ_MIN;
+ req=3;written=0;
+ if(api->query_read(RUNTIME_COMMAND_RTC,&req,1,reply,RUNTIME_QUERY_MAX,&written)==0 && written==4) {
+  int32_t candidate=(int32_t)boot_le32(reply);
+  if(rtc_tz_valid(candidate))tz_min=candidate;
+ }
+ page_demand(api,0,0,1);
+ RuntimePowerReading power={0};
+ int power_known=api->power_read && api->power_read(&power,sizeof(power))==0;
+ uint32_t started=api->millis(),last_power=started;
+ int armed=!api->key_pressed();
+ unsigned release_streak=armed?2:0,press_streak=0;
+ spectrum_display_boot_clock(api,base_utc_ms,tz_min,valid==1,0,BOOT_CLOCK_DURATION_MS,
+                             armed,&power,power_known,1);
+ auto_backlight_init(api);
+ while(!api->should_stop()) {
+  int key_down=api->key_pressed();
+  if(!armed) {
+   if(!key_down){if(++release_streak>=2)armed=1;}
+   else release_streak=0;
+  } else {
+   if(key_down) {
+    if(++press_streak>=2) {
+     while(api->key_pressed() && !api->should_stop())api->sleep_ms(15);
+     return api->should_stop()?BOOT_CLOCK_STOP:BOOT_CLOCK_START;
+    }
+   } else press_streak=0;
+  }
+  uint32_t now=api->millis(),elapsed=now-started;
+  if(elapsed>=BOOT_CLOCK_DURATION_MS) {
+   power_known=api->power_read && api->power_read(&power,sizeof(power))==0;
+   int powered=power_known && (power.flags&RUNTIME_POWER_USB);
+   if(powered && auto_backlight_screen_off(api))return BOOT_CLOCK_SLEEP_BLANK;
+   int32_t result=api->standby();
+   if(result==1 || api->should_stop())return BOOT_CLOCK_STOP;
+   return BOOT_CLOCK_START;
+  }
+  if((uint32_t)(now-last_power)>=250) {
+   power_known=api->power_read && api->power_read(&power,sizeof(power))==0;
+   last_power=now;
+  }
+  int64_t now_utc=valid==1?base_utc_ms+(int64_t)elapsed:0;
+  spectrum_display_boot_clock(api,now_utc,tz_min,valid==1,elapsed,BOOT_CLOCK_DURATION_MS,
+                              armed,&power,power_known,0);
+  api->sleep_ms(15);
+ }
+ return BOOT_CLOCK_STOP;
+}
 int app_main(const RuntimeApi *api)
 {
  static const char ok[] = "tinySpec hello: data/bss OK";
  static const char bad[] = "tinySpec hello: data/bss FAILED";
+ int ble_recording=0;
  if (!self_check()) { api->log(bad, sizeof(bad)-1); return 1; }
  api->log(ok, sizeof(ok)-1);
  int has_sleep_state=api->version>=0x10010 &&
@@ -42,28 +178,110 @@ int app_main(const RuntimeApi *api)
  unsigned page=has_sleep_state && api->take_sleep_state?api->take_sleep_state():0;
  int calibration_resume=page==0x86;
  if(calibration_resume)page=6;
- if(page>9)page=0;
+ if(page>APP_PAGE_IR)page=0;
  RuntimeSettings preferences=app_preferences(api);
- if(!calibration_resume && preferences.start_page<8)page=preferences.start_page;
- if(page!=6 && !app_page_visible(api,&preferences,page))page=0;
+ unsigned start_page=app_start_page(api,&preferences);
+ if(!calibration_resume && start_page!=SETTINGS_RESUME_PAGE)page=start_page;
+ if(page!=6 && !app_page_visible(api,&preferences,page))page=app_page_visible(api,&preferences,0)?0:3;
+ BootClockResult boot_result=boot_clock_gate(api,calibration_resume);
+ if(boot_result==BOOT_CLOCK_STOP)return 0;
  focus_page(api,page);
  if(has_sleep_state && api->save_sleep_state)api->save_sleep_state(page);
  if(page!=3 && page!=6)spectrum_display_init(api,page);
  wifi_setup_init(api);
  if(page==3 || page==6)enter_connection_page(api,page);
- auto_backlight_init(api);
+ if(boot_result!=BOOT_CLOCK_SLEEP_BLANK)auto_backlight_init(api);
  uint32_t pressed_at=0;
  uint32_t last_activity=api->millis();
  int holding=0,long_press=0,pending_click=0,combo=0,double_click=0,recent_click=0;
- int screen_off=0;
+ int screen_off=boot_result==BOOT_CLOCK_SLEEP_BLANK;
  int charging_view=0,charging_first=0,charging_dismissed=0,charging_wait_release=0;
  uint32_t released_at=0;
+ unsigned remote_gesture=0;
+ uint32_t remote_started=0;
+ const int has_remote_key=api->version>=0x10031 &&
+  api->size>=offsetof(RuntimeApi,take_remote_key)+sizeof(api->take_remote_key) && api->take_remote_key;
+ const int has_page_status=api->version>=0x10033 &&
+  api->size>=offsetof(RuntimeApi,publish_app_page)+sizeof(api->publish_app_page) && api->publish_app_page;
  while (!api->should_stop()) {
+  poll_flash_stop(api);
   unsigned previous_language=preferences.language;
   preferences=app_preferences(api);
   if(previous_language!=preferences.language && !screen_off && !charging_view && page!=3 && page!=6)spectrum_display_show(api,page);
-  if(!screen_off)auto_backlight_poll(api);
+  page_demand(api,charging_view?3:page,preferences.backlight_auto,screen_off);
+  if(!screen_off && page!=APP_PAGE_FLASH)auto_backlight_poll(api);
   uint32_t sampled_at=api->millis();
+  int key_down=api->key_pressed();
+  if(has_remote_key) {
+   /* Do not add a virtual pulse to a physical gesture or an earlier click.
+    * A real press immediately takes priority. */
+   if(key_down)remote_gesture=0;
+   const unsigned available=remote_page_mask(api,&preferences)|(1U<<page);
+   if(has_page_status)api->publish_app_page(page,available);
+   unsigned remote_ready=0;
+   if(!key_down && !remote_gesture && !holding && !pending_click && !charging_wait_release &&
+      (!recent_click || sampled_at-released_at>STANDBY_CLICK_GAP_MS)) {
+    remote_ready=1U|(available<<1);
+   }
+   const unsigned requested=api->take_remote_key(remote_ready);
+   if(requested==RUNTIME_REMOTE_RECORDER_START && recorder_start_check(api)==0)goto start_recording;
+   if(requested==RUNTIME_REMOTE_RECORDER_START)continue;
+   if(requested==RUNTIME_REMOTE_STA_CONNECT) {
+    if(screen_off)auto_backlight_screen_on(api);
+    if(charging_view)charging_dismissed=1;
+    screen_off=charging_view=recent_click=0;
+    last_activity=sampled_at;
+    spectrum_hold_cancel();
+    ble_console_shutdown(api);
+    if(page!=3) {
+     page=3;focus_page(api,page);
+     page_demand(api,page,preferences.backlight_auto,0);
+    }
+    wifi_setup_enter(api);
+    wifi_setup_reconnect_saved(api);
+    continue;
+   }
+   if(requested>=RUNTIME_REMOTE_PAGE_BASE && requested<RUNTIME_REMOTE_PAGE_BASE+RUNTIME_REMOTE_PAGE_COUNT) {
+    unsigned target=requested-RUNTIME_REMOTE_PAGE_BASE;
+    if(remote_ready&(1U<<(target+1))) {
+     int redraw=target!=page || charging_view || screen_off;
+     if(screen_off)auto_backlight_screen_on(api);
+     if(charging_view)charging_dismissed=1;
+     screen_off=charging_view=recent_click=0;
+     last_activity=sampled_at;
+     if(redraw) {
+      navigate_page(api,page,target,has_sleep_state);
+      page=target;
+      page_demand(api,page,preferences.backlight_auto,0);
+     }
+    }
+    continue;
+   }
+   /* The PPFD display can occupy much of a simulated key pulse. Apply the
+    * already decoded USB/BLE/Wi-Fi gesture as a single App action. */
+   if(page==8 && !key_down && !charging_view && !screen_off &&
+      (requested==RUNTIME_REMOTE_KEY_CLICK || requested==RUNTIME_REMOTE_KEY_DOUBLE_CLICK)) {
+    if(requested==RUNTIME_REMOTE_KEY_DOUBLE_CLICK)spectrum_display_plant_record_toggle(api);
+    else spectrum_display_toggle_hold(api);
+    last_activity=sampled_at;
+    continue;
+   }
+   if(requested) {remote_started=sampled_at;remote_gesture=requested;}
+   if(remote_gesture) {
+    const uint32_t elapsed=sampled_at-remote_started;
+    if(remote_gesture==RUNTIME_REMOTE_KEY_LONG_PRESS) {
+     key_down=elapsed<REMOTE_LONG_MS || (holding && !long_press);
+    } else if(remote_gesture==RUNTIME_REMOTE_KEY_DOUBLE_CLICK) {
+     key_down=elapsed<REMOTE_CLICK_MS ||
+      (elapsed>=REMOTE_CLICK_MS+REMOTE_CLICK_GAP_MS && elapsed<2*REMOTE_CLICK_MS+REMOTE_CLICK_GAP_MS);
+     if(elapsed>=2*REMOTE_CLICK_MS+REMOTE_CLICK_GAP_MS)remote_gesture=0;
+    } else {
+     key_down=elapsed<REMOTE_CLICK_MS;
+     if(!key_down)remote_gesture=0;
+    }
+    if(remote_gesture==RUNTIME_REMOTE_KEY_LONG_PRESS && !key_down)remote_gesture=0;
+   }
+  }
   /* On older Runtime APIs, preserve USB host availability without dimming. */
   RuntimePowerReading power={0};
   int power_known=api->power_read && api->power_read(&power,sizeof(power))==0;
@@ -75,11 +293,11 @@ int app_main(const RuntimeApi *api)
    if(!screen_off)spectrum_display_show(api,page);
   }
   if(charging_wait_release) {
-   if(api->key_pressed())goto poll_services;
+   if(key_down)goto poll_services;
    charging_wait_release=0;
   }
   if(!screen_off && charging_view) {
-   if(api->key_pressed()) {
+   if(key_down) {
     charging_view=0;charging_dismissed=charging_wait_release=1;
     holding=long_press=pending_click=combo=double_click=recent_click=0;
     focus_page(api,page);spectrum_display_show(api,page);last_activity=sampled_at;
@@ -90,14 +308,14 @@ int app_main(const RuntimeApi *api)
   }
   /* A page-switch press still belongs to navigation until the key is released. */
   if(!screen_off && !charging_dismissed && powered && (power.flags&RUNTIME_POWER_CHARGING) &&
-     page!=3 && page!=6 && !ble_console_connected() && !wifi_setup_is_active(api) &&
-     !spectrum_display_is_held() && api->display_draw && (api->capabilities&RUNTIME_CAP_DISPLAY) &&
-     !api->key_pressed()) {
+     page!=3 && page!=6 && page!=APP_PAGE_FLASH && page!=APP_PAGE_IR && !ble_console_connected() && !wifi_setup_is_active(api) &&
+     !spectrum_display_is_held() && !spectrum_display_plant_recording() && api->display_draw && (api->capabilities&RUNTIME_CAP_DISPLAY) &&
+     !key_down) {
    charging_view=charging_first=1;holding=long_press=pending_click=combo=double_click=recent_click=0;
    focus_page(api,0);last_activity=sampled_at;goto poll_services;
   }
   if(screen_off) {
-   if(!api->key_pressed())holding=0;
+   if(!key_down)holding=0;
    else if(!holding) {
     auto_backlight_screen_on(api);
     screen_off=0;
@@ -109,7 +327,7 @@ int app_main(const RuntimeApi *api)
    last_activity=sampled_at;
    goto poll_services;
   }
-  if(api->key_pressed()) {
+  if(key_down) {
    last_activity=sampled_at;
    if(!holding) {
     holding=1;long_press=0;pressed_at=sampled_at;
@@ -144,14 +362,9 @@ int app_main(const RuntimeApi *api)
      else {spectrum_display_show(api,page);wifi_setup_init(api);}
      last_activity=api->millis();
     } else if(page!=0 || !spectrum_hold_cycle(api)) {
-     spectrum_hold_cancel();
-     if(page==3)wifi_setup_leave(api);
-     if(page==6)ble_console_leave(api);
-     page=page==0?9:page==9 && api->version>=0x10021 && api->plant_focus && api->plant_cached?8:app_next_page(api,&preferences,(page==8 || page==9)?0:page);
-     focus_page(api,page);
-     if(has_sleep_state && api->save_sleep_state)api->save_sleep_state(page);
-     if(page==3 || page==6)enter_connection_page(api,page);
-     else spectrum_display_show(api,page);
+     unsigned next=app_next_page(api,&preferences,page);
+     navigate_page(api,page,next,has_sleep_state);
+     page=next;
     }
    }
    api->sleep_ms(page==9?5:20);
@@ -163,13 +376,14 @@ int app_main(const RuntimeApi *api)
     if(double_click) {
      if(page==3) {
       wifi_setup_connect_saved(api);
-     } else if(page==9) {
+     } else if(page==9 || page==APP_PAGE_FLASH || page==APP_PAGE_BLUE_LIGHT) {
       spectrum_display_glass_reference(api);
+     } else if(page==8) {
+      spectrum_display_plant_record_toggle(api);
      } else if(page==0 && spectrum_display_is_held()) {
-      if(preferences.double_click_record && api->recorder_control)goto start_recording;
+      if(preferences.double_click_record && api->recorder_control){ble_recording=0;goto start_recording;}
      } else {
       spectrum_hold_cancel();
-      /* Live spectrum stays on the CNN output; double click only records in HOLD. */
      }
     }
     else if(page==9) {
@@ -190,9 +404,10 @@ int app_main(const RuntimeApi *api)
    if(page==3 || page==6)switch_connection_tab(api,&page);
    else spectrum_display_toggle_hold(api);
   }
-  if(wifi_setup_is_active(api) || ble_console_connected())last_activity=sampled_at;
+  if(wifi_setup_is_active(api) || ble_console_connected() || page==APP_PAGE_FLASH || spectrum_display_plant_recording())last_activity=sampled_at;
   if(preferences.idle_timeout_s && (uint32_t)(sampled_at-last_activity)>=preferences.idle_timeout_s*1000U) {
 idle_standby:
+   if(has_remote_key)(void)api->take_remote_key(0);
    spectrum_hold_cancel();
    if(powered && auto_backlight_screen_off(api)) {
     screen_off=1;
@@ -224,18 +439,29 @@ poll_services:
   }
   if(page==0)spectrum_hold_poll(api,api->millis());
   wifi_setup_poll(api);
-  if(wifi_setup_take_recorder_start() && api->recorder_control) {
+  ble_recording=ble_console_take_recorder_start(api);
+  if((ble_recording || wifi_setup_take_recorder_start()) && api->recorder_control) {
 start_recording:
+   if(has_remote_key)(void)api->take_remote_key(0);
    spectrum_hold_cancel();wifi_setup_suspend(api);ble_console_shutdown(api);
    RuntimeRecorderRequest request={.op=RECORDER_RUN};RuntimeRecorderResponse response={0};
    int32_t result=api->recorder_control(&request,sizeof(request),&response,sizeof(response));
    if(result<0) {static const char error[]="low-power recording failed";api->log(error,sizeof(error)-1);}
    if(api->should_stop())break;
+   if(ble_recording) {
+    page=6;screen_off=0;holding=long_press=pending_click=combo=double_click=recent_click=0;
+    focus_page(api,page);wifi_setup_init(api);enter_connection_page(api,page);
+    auto_backlight_init(api);last_activity=api->millis();
+    while(api->key_pressed() && !api->should_stop())api->sleep_ms(20);
+    continue;
+   }
    /* Recording owns the display and radios until it returns. */
-   page=0;screen_off=0;holding=long_press=pending_click=combo=double_click=recent_click=0;
+   page=app_page_visible(api,&preferences,0)?0:3;screen_off=0;holding=long_press=pending_click=combo=double_click=recent_click=0;
    focus_page(api,page);
    if(has_sleep_state && api->save_sleep_state)api->save_sleep_state(page);
-   spectrum_display_show(api,page);wifi_setup_init(api);auto_backlight_init(api);
+   wifi_setup_init(api);
+   if(page==3)enter_connection_page(api,page);else spectrum_display_show(api,page);
+   auto_backlight_init(api);
    while(api->key_pressed() && !api->should_stop())api->sleep_ms(20);
    last_activity=api->millis();
   }

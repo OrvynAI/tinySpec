@@ -9,6 +9,10 @@ class TinySpecError(ValueError):
     code = 'device_error'
 
 
+class DeviceBusy(TinySpecError):
+    code = 'busy'
+
+
 class UnsupportedOperation(TinySpecError):
     code = 'unsupported'
 
@@ -69,3 +73,19 @@ def stream_options(count, interval):
 
 def sample_key(row):
     return row['kind'], row['error'], row.get('timestamp_ms')
+
+
+def command_request(op, payload):
+    if type(op) is not int or not 0 <= op <= 255 or not isinstance(payload, bytes) or len(payload) > 100:
+        raise ValueError('Command requires an 8-bit operation and up to 100 payload bytes')
+    return bytes([op]) + payload
+
+
+def command_result(op, status, data):
+    if status == 5:
+        raise UnsupportedOperation(f'Device does not support operation 0x{op:02x}')
+    if status == 7:
+        raise DeviceBusy(f'Device operation 0x{op:02x} returned status 7')
+    if status:
+        raise TinySpecError(f'Device operation 0x{op:02x} returned status {status}')
+    return data

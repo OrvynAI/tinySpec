@@ -17,4 +17,6 @@
  * the App read time. Reading power does not start ADC conversions. */
 typedef struct {
  uint32_t timestamp_ms,battery_mv,percentage,flags;
+ /* API 1.36: battery NTC in millidegrees Celsius; INT32_MIN if unavailable. */
+ int32_t battery_temp_mc;
 } RuntimePowerReading;

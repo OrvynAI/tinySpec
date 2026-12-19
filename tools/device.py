@@ -1,6 +1,6 @@
 """Exclusive USB management. No control-line resets for queries or mode changes."""
 import contextlib
-import fcntl
+import errno
 import hashlib
 import json
 import os
@@ -14,8 +14,50 @@ import zlib
 from wire import Parser,encode
 from app_pack import HEADER,header_valid
 
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
+
+
+def lock_port_file(handle):
+    if os.name != 'nt':
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    handle.seek(0)
+    try:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EDEADLK):
+            raise BlockingIOError(error.errno, error.strerror) from error
+        raise
+
+
+def windows_native_serial(serial):
+    import ctypes
+    from serial import win32
+
+    class QuietNativeSerial(serial.Serial):
+        def _reconfigure_port(self):
+            # pySerial's Windows backend applies modem controls in SetCommState.
+            # Read the existing modes before it applies the new line settings.
+            control = win32.DCB()
+            control.DCBlength = ctypes.sizeof(control)
+            if not win32.GetCommState(self._port_handle, ctypes.byref(control)):
+                raise serial.SerialException(f'Cannot read COM control modes: {ctypes.WinError()}')
+            if control.fRtsControl == win32.RTS_CONTROL_TOGGLE:
+                raise serial.SerialException('Native USB cannot preserve COM RTS toggle mode')
+            self._dtr_state = control.fDtrControl == win32.DTR_CONTROL_ENABLE
+            self._rts_state = control.fRtsControl == win32.RTS_CONTROL_ENABLE
+            self._dsrdtr = control.fDtrControl == win32.DTR_CONTROL_HANDSHAKE
+            self._rtscts = control.fRtsControl == win32.RTS_CONTROL_HANDSHAKE
+            super()._reconfigure_port()
+
+    return QuietNativeSerial
+
 TCS_CHANNELS = 'F1 F2 FZ F3 F4 FY F5 FXL F6 F7 F8 NIR VIS'.split()
 TCS_FACTOR_ONE = 65536
+TCS_FACTOR_MAX = 32768 * TCS_FACTOR_ONE
 TCS_CALIBRATION = struct.Struct('<I13I')
 TCS_CALIBRATION_COMMAND = 0x61
 
@@ -34,7 +76,7 @@ def read_tcs_calibration(c):
     if len(data) != TCS_CALIBRATION.size:
         raise ValueError('Invalid TCS3448 calibration response length')
     version, *factors = TCS_CALIBRATION.unpack(data)
-    if version != 1 or any(not 1 <= factor <= 2*TCS_FACTOR_ONE for factor in factors):
+    if version != 1 or any(not 1 <= factor <= TCS_FACTOR_MAX for factor in factors):
         raise ValueError('Invalid TCS3448 calibration response')
     return data, {name: factor/TCS_FACTOR_ONE for name, factor in zip(TCS_CHANNELS, factors)}
 
@@ -49,6 +91,8 @@ class Client:
         import serial
         from serial.tools.list_ports import comports
         self.a=a; self.port=a.port; self.serial_id=None; self.serial=None; self.seq=0
+        if os.name=='nt' and self.port:
+            self.port=self.port.upper()
         ports=list(comports())
         # Installation may start while native USB is still re-enumerating.
         # Queries retain their existing immediate discovery behavior.
@@ -79,16 +123,17 @@ class Client:
         # Same identity shares a lock across USB re-enumeration and command types.
         key=self.serial_id or self.port.replace('/dev/cu.','/dev/tty.')
         lock_name='tinyspec-port-'+hashlib.sha256(key.encode()).hexdigest()[:20]+'.lock'
-        self.lock=open(Path(tempfile.gettempdir())/lock_name,'w')
-        try: fcntl.flock(self.lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        self.lock=open(Path(tempfile.gettempdir())/lock_name,'a+b')
+        try: lock_port_file(self.lock)
         except BlockingIOError: self.lock.close(); raise ValueError(f'Port busy: {self.port}')
+        except OSError: self.lock.close(); raise
         self.parser=Parser()
         try:
             if open_serial: self.open()
         except Exception: self.lock.close(); raise
     def check_port_owner(self):
         # Check unrelated applications too; never kill their process.
-        if Path('/usr/sbin/lsof').exists():
+        if os.name!='nt' and Path('/usr/sbin/lsof').exists():
             paths=[self.port]
             if self.port.startswith('/dev/cu.'):
                 paths.append(self.port.replace('/dev/cu.','/dev/tty.',1))
@@ -101,7 +146,10 @@ class Client:
         import serial
         self.check_port_owner()
         serial_class=serial.Serial
-        if getattr(self,'native_usb',False):
+        native_usb=getattr(self,'native_usb',False)
+        if native_usb and os.name=='nt':
+            serial_class=windows_native_serial(serial)
+        elif native_usb:
             # Native USB uses modem-control transitions as chip reset commands.
             # PySerial's ordinary open applies both lines; leave them untouched.
             class QuietNativeSerial(serial.Serial):
@@ -111,7 +159,7 @@ class Client:
         s=serial_class(port=None,baudrate=int(self.a.baud),timeout=0.1,write_timeout=5,exclusive=True)
         s.dtr=False; s.rts=False; s.port=self.port; s.open()
         try:
-            if getattr(self,'native_usb',False):
+            if native_usb and os.name!='nt':
                 # Do not drop control lines when the last POSIX handle closes.
                 import termios
                 attrs=termios.tcgetattr(s.fileno())
@@ -184,8 +232,11 @@ class Client:
         # v1 used one profile/API for both firmware roles. Only explicitly
         # audited legacy profiles share this boot/Flash contract. v2 names
         # that contract directly; Runtime API revisions do not affect it.
-        compatible_profile = (fields[0] == 2 and fields[2] == p['boot_profile_id'] or
-                              fields[0] == 1 and p['legacy_identity_profiles'].get(str(fields[2])) == p['boot_profile_id'])
+        # The previous boot profile uses the same Runtime write region and
+        # handoff. Its IAP keeps its original key and recovery behavior.
+        boot_profile = fields[2] if fields[0] == 2 else (
+            p['legacy_identity_profiles'].get(str(fields[2])) if fields[0] == 1 else None)
+        compatible_profile = boot_profile in (p['boot_profile_id'], *p.get('compatible_boot_profiles', ()))
         mode=fields[3]
         if (not compatible_profile or fields[1]!=2 or mode not in (1,2) or mode!=info[1] or
             fields[6:9]!=(p['runtime_region_size'],p['app_region_offset'],p['app_region_size'])):
@@ -196,7 +247,7 @@ class Client:
         if addresses!=expected:
             raise ValueError(f'Device Flash partition mismatch: {addresses}')
         return {'mode':mode,'maintenance':fields[4],'attempts':fields[5],'ram':fields[10],
-                'boot_profile':p['boot_profile_id'],'api':fields[9] if mode==2 else None,
+                'boot_profile':boot_profile,'api':fields[9] if mode==2 else None,
                 'version':info[28:60].split(b'\0')[0].decode(errors='replace')}
     def device_description(self):
         try:
@@ -348,6 +399,24 @@ def validate_runtime(data,p):
     if data[23] and hashlib.sha256(data[:end]).digest()!=data[end:]: raise ValueError('Bad image SHA256')
 
 
+def set_install_clock(c):
+    """Set UTC after a verified install without registering a synchronization."""
+    try:
+        reply = c.request(0x8c, struct.pack('<Bq', 4, time.time_ns() // 1_000_000))
+        if len(reply) != 56 or struct.unpack_from('<II', reply) != (1, 1):
+            raise ValueError('Runtime did not confirm a valid RTC clock')
+    except DeviceStatusError as error:
+        if error.status in (4, 5):
+            print('RTC write skipped: Runtime does not support install-time clock setting.', flush=True)
+            return
+        print(f'RTC write failed after firmware install: {error}', file=sys.stderr, flush=True)
+        return
+    except (OSError, TimeoutError, ValueError) as error:
+        print(f'RTC write failed after firmware install: {error}', file=sys.stderr, flush=True)
+        return
+    print('RTC set from host UTC; last synchronization unchanged.', flush=True)
+
+
 def install_runtime(c,data):
     from runtime_version import image_version
     version=image_version(data)
@@ -430,14 +499,17 @@ def iap_protection(c):
 
 @contextlib.contextmanager
 def connect_iap_stub(c, *, require_blank):
-    """Retry only ROM/stub setup, never Flash checks, recovery or writes."""
+    """Reconnect by USB identity and fall back to ROM before any Flash operation."""
     import esptool
     from esptool.util import FatalError
     from serial.tools.list_ports import comports
 
     retryable=bool(c.native_usb and c.serial_id)
-    for attempt in range(3 if retryable else 1):
+    attempts=3 if retryable else 1
+    use_rom=False
+    for attempt in range(attempts+1):
         stack=contextlib.ExitStack()
+        starting_stub=False
         try:
             c.check_port_owner()
             rom=stack.enter_context(esptool.connect_esp(
@@ -445,12 +517,19 @@ def connect_iap_stub(c, *, require_blank):
             device_id=bytes(rom.read_mac()).hex().upper()
             if c.serial_id and (require_blank or c.native_usb) and device_id!=c.serial_id.replace(':','').upper():
                 raise ValueError(f'ROM device {device_id} does not match USB identity {c.serial_id}')
-            esp=esptool.run_stub(rom)
+            starting_stub=not use_rom
+            esp=esptool.run_stub(rom) if starting_stub else rom
         except (FatalError,OSError) as error:
             stack.close()
-            if not retryable or attempt==2: raise
-            print(f'ROM/stub setup failed ({error}); retry {attempt+1}/2. '
-                  'No Flash writes have started; waiting for the same USB device...',flush=True)
+            if use_rom or not retryable: raise
+            if attempt==attempts-1:
+                if not starting_stub: raise
+                use_rom=True
+                print(f'Stub setup failed ({error}); trying ROM-only mode. '
+                      'No Flash writes have started; waiting for the same USB device...',flush=True)
+            else:
+                print(f'ROM/stub setup failed ({error}); retry {attempt+1}/{attempts-1}. '
+                      'No Flash writes have started; waiting for the same USB device...',flush=True)
             deadline=time.monotonic()+float(c.a.connect_timeout)
             # Allow a disappearing USB interface to settle before rediscovery.
             time.sleep(0.5)
@@ -500,7 +579,11 @@ def erase_foreign_factory_flash(esp, profile):
                              'compatible installed IAP, or runtime-install and app-install to upgrade.')
     print('No tinySpec IAP signature found; erasing all Flash before factory installation.',
           flush=True)
-    esptool.erase_flash(esp)
+    if esp.IS_STUB is False:
+        # ROM supports sector-range erase, but the chip-erase command requires a stub.
+        esptool.erase_region(esp, 0, flash_size)
+    else:
+        esptool.erase_flash(esp)
     erased = hashlib.md5(b'\xff' * flash_size, usedforsecurity=False).hexdigest()
     if esp.flash_md5sum(0, flash_size) != erased:
         raise ValueError('Full Flash erase verification failed; IAP was not written')
@@ -548,6 +631,10 @@ def flash_iap(c, *, require_blank, initialize_nvs, erase_foreign=False):
             if esp.flash_id() >> 16 != flash_size.bit_length() - 1:
                 esptool.reset_chip(esp, 'watchdog-reset')
                 raise ValueError('Detected Flash capacity does not match the factory profile')
+            # ROM defaults to 2 MiB until SPI_SET_PARAMS; configure the verified
+            # capacity before the first MD5/read, including the factory tail.
+            if esp.IS_STUB is False:
+                esp.flash_set_parameters(flash_size)
             if require_blank:
                 runtime_start = a.p['runtime_address']
                 # The gap before Runtime is outside the installation's writes.
@@ -565,7 +652,7 @@ def flash_iap(c, *, require_blank, initialize_nvs, erase_foreign=False):
                                          'For an installed board use runtime-install and app-install.')
             else:
                 from iap_recovery import prepare_iap_flash
-                prepare_iap_flash(esp, a.base, bytes(esp.read_mac()).hex().upper(), flash_size)
+                prepare_iap_flash(esp, flash_size)
             esptool.write_flash(esp, segments, **manifest['flash_settings'])
             esptool.reset_chip(esp, 'watchdog-reset')
     except FatalError as error:
@@ -576,7 +663,7 @@ def flash_blank_iap(c, *, erase_foreign=False):
     flash_iap(c, require_blank=True, initialize_nvs=True, erase_foreign=erase_foreign)
 
 
-def factory_install(c, *, erase_foreign=False, update_only=False):
+def factory_install(c, *, erase_foreign=False, update_only=False, reflash=False):
     from project import app_directory, ram_base
     from factory_checks import check_board, check_radios, report, report_uv_sensor, summarize
 
@@ -599,17 +686,20 @@ def factory_install(c, *, erase_foreign=False, update_only=False):
         raise ValueError('Invalid App package for the factory Runtime')
 
     resume = update_only or a.factory_resume == '1'
-    if resume:
+    if reflash:
+        print('Factory stage 1/3: entering ROM and reflashing IAP', flush=True)
+        flash_iap(c, require_blank=False, initialize_nvs=False)
+    elif resume:
         print('Factory stage 1/3: checking installed IAP', flush=True)
     else:
         print('Factory stage 1/3: entering ROM and flashing IAP', flush=True)
         flash_blank_iap(c, erase_foreign=erase_foreign)
-    if resume:
+    if resume or reflash:
         identity = c.wait_mode(None)
         product = c.verify_product(identity)
         if not product or product['device_id'] != c.serial_id.replace(':', '').upper():
             raise ValueError('Product identity does not match the selected USB device')
-        print('Factory resume: entering IAP maintenance; existing IAP will be preserved.', flush=True)
+        print('Entering IAP maintenance.', flush=True)
         iap = c.enter()
     else:
         iap = c.wait_mode(1)
@@ -628,6 +718,7 @@ def factory_install(c, *, erase_foreign=False, update_only=False):
 
     print(f'Factory stage 3/3: installing {a.app}', flush=True)
     info = install_app(c, app, identity, c.app_info())
+    set_install_clock(c)
     if update_only:
         result = start_app(c, info)
         print('Factory update complete:', json.dumps(result), flush=True)
@@ -656,13 +747,22 @@ def execute(a,action):
     try:
         if action=='factory-install':
             c=Client(a,open_serial=False)
-            factory_install(c, erase_foreign=True); return
+            factory_install(c, erase_foreign=True, reflash=a.factory_reflash == '1'); return
         if action=='iap-flash':
             c=Client(a,open_serial=False)
             initialize_nvs=a.iap_init_nvs=='1'
             if initialize_nvs:
                 print('Initializing NVS for legacy layout migration.')
             flash_iap(c,require_blank=False,initialize_nvs=initialize_nvs)
+            try:
+                started = c.wait_mode(None, timeout=5)
+            except (OSError, TimeoutError, ValueError) as error:
+                print(f'RTC write skipped after IAP flash: {error}', file=sys.stderr, flush=True)
+            else:
+                if started['mode'] == 2:
+                    set_install_clock(c)
+                else:
+                    print('RTC write skipped: device is in IAP maintenance.', flush=True)
             return
         calibration_action=action in ('tcs-calibration-read','tcs-calibration-write')
         calibration_data=None
@@ -716,6 +816,7 @@ def execute(a,action):
             if expected and any(started.get(key)!=value for key,value in expected.items()):
                 raise ValueError('Runtime was installed and started, but API/RAM does not match the SDK; '
                                  'do not install Apps until the release is checked')
+            set_install_clock(c)
             return
         if action in ('iap-reboot','runtime-verify','runtime-start'):
             if identity['mode']!=1: raise ValueError('This command requires IAP; run make iap-enter')
@@ -726,6 +827,29 @@ def execute(a,action):
         if identity['mode']!=2: raise ValueError('App management requires Runtime; install/start Runtime first')
         info=c.app_info()
         if action=='app-status': print(json.dumps(info,indent=2)); return
+        if action=='app-page':
+            if info['api']<0x1002e or not info['running']:
+                raise ValueError('USB page control requires a running App and Runtime with USB page support')
+            pages={'spectrum':0,'chromaticity':1,'color':2,'wifi':3,'uv':4,'flicker':5,'ble':6,
+                   'quality':7,'plant':8,'glass':9,'blue-light':10,'flash':11,'ir':12}
+            names={value:name for name,value in pages.items()}
+            current,available=struct.unpack('<BH',c.request(0x49))
+            if a.page:
+                page=pages.get(a.page.lower())
+                if page is None and a.page.isascii() and a.page.isdecimal():
+                    page=int(a.page)
+                if page not in names or not (available & (1<<page)):
+                    raise ValueError('Choose an available page: '+', '.join(name for name,i in pages.items() if available & (1<<i)))
+                c.request(0x49,bytes([page]))
+                deadline=time.monotonic()+3
+                while True:
+                    current,available=struct.unpack('<BH',c.request(0x49))
+                    if current==page: break
+                    if time.monotonic()>=deadline: raise ValueError('App did not confirm the requested page')
+                    time.sleep(0.05)
+            print(json.dumps({'page':current,'name':names.get(current),
+                              'available':[name for name,i in pages.items() if available & (1<<i)]}))
+            return
         if action=='app-stop': c.stop(); print('App stopped'); return
         if action=='app-start':
             start_app(c,info); return
@@ -742,6 +866,7 @@ def execute(a,action):
         if action=='app-install':
             data=Path(getattr(a,'app_file',None) or a.base/'apps'/a.app/(a.app+'.xapp')).read_bytes()
             install_app(c,data,identity,info)
+            set_install_clock(c)
             print('App committed; start with make app-start'); return
         raise ValueError('Unknown action '+action)
     except KeyboardInterrupt:

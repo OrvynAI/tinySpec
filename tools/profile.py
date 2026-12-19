@@ -15,6 +15,9 @@ def load(target='esp32c3', board='tinyspec-c3'):
 def validate(p):
     assert p['target']=='esp32c3' and p['board']=='tinyspec-c3'
     assert type(p['boot_profile_id']) is int and 0 < p['boot_profile_id'] <= 0xffffffff
+    compatible = p.get('compatible_boot_profiles', [])
+    assert isinstance(compatible, list) and all(type(value) is int and 0 < value <= 0xffffffff for value in compatible)
+    assert len(set(compatible)) == len(compatible) and p['boot_profile_id'] not in compatible
     assert isinstance(p['legacy_identity_profiles'], dict)
     assert all(k.isdecimal() and 0 < int(k) <= 0xffffffff and type(v) is int and 0 < v <= 0xffffffff
                for k,v in p['legacy_identity_profiles'].items())

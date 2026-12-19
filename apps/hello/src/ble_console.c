@@ -2,8 +2,14 @@
 #include <string.h>
 #include "connection_ui.h"
 #include "status_bar.h"
+#include "ble_management.h"
+static uint32_t management_start_at;
+static int management_armed,management_start_pending;
 static int opened,visible,connected,drawn=-1;
-static RuntimeFlickerWaveform waveform;
+static union {RuntimeFlickerWaveform waveform;uint32_t query[RUNTIME_QUERY_MAX/4];} snapshot;
+static uint32_t query_size;
+static unsigned query_op,query_token;
+#define waveform snapshot.waveform
 static int backlight_owned;
 static void release_backlight(const RuntimeApi *a)
 {
@@ -39,7 +45,7 @@ void ble_console_shutdown(const RuntimeApi *a)
 {
  release_backlight(a);
  if(opened && command(a,W_BLE_CLOSE))return; /* Keep ownership on teardown failure. */
- opened=connected=0;drawn=-1;memset(&waveform,0,sizeof(waveform));
+ management_armed=management_start_pending=0;opened=connected=0;drawn=-1;query_size=0;memset(&waveform,0,sizeof(waveform));
 }
 static int advertise(const RuntimeApi *a)
 {
@@ -60,7 +66,7 @@ void ble_console_enter(const RuntimeApi *a)
 static int status(const RuntimeApi *a)
 {
  RuntimeBleRequest r={.op=W_BLE_STATUS};RuntimeBleResponse s;
- int e=control(a,&r,&s);if(!e) {connected=s.connected;if(!connected)release_backlight(a);}return e;
+ int e=control(a,&r,&s);if(!e) {connected=s.connected;if(!connected){management_armed=management_start_pending=0;query_size=0;waveform.count=0;release_backlight(a);}}return e;
 }
 void ble_console_leave(const RuntimeApi *a)
 {
@@ -70,10 +76,49 @@ void ble_console_leave(const RuntimeApi *a)
 int ble_console_connected(void) {return connected;}
 static void put32(uint8_t *p,uint32_t value)
 {for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(value>>(8*i));}
+/* Request [3, seq, op, offsetLE16, token, optional command arguments].
+ * An offset-zero request pins a snapshot until the last chunk or next snapshot. */
+static void query_reply(const RuntimeApi *a,const RuntimeBleResponse *event)
+{
+ const uint8_t *p=event->data;
+ RuntimeBleRequest response={.op=W_BLE_SERVER_VALUE,.length=12};RuntimeBleResponse ignored;
+ memcpy(response.data,p,6);
+ unsigned offset=p[3]|((unsigned)p[4]<<8),status=4;
+ if(!offset) {
+  waveform.count=0;query_size=0;query_token=p[5];query_op=p[2];
+  if(p[5]!=p[1])status=4;
+  else if(!a->query_read)status=7;
+  else status=a->query_read(p[2],p+6,event->length-6,snapshot.query,sizeof(snapshot.query),&query_size);
+ } else if(event->length==6 && query_op==p[2] && query_token==p[5] && offset<query_size)status=0;
+ response.data[6]=status;
+ if(!status) {
+  unsigned count=query_size-offset;if(count>200)count=200;
+  response.data[8]=query_size;response.data[9]=query_size>>8;
+  memcpy(response.data+12,(const uint8_t *)snapshot.query+offset,count);
+  response.length+=count;
+ }
+ (void)control(a,&response,&ignored);
+}
 static void reply(const RuntimeApi *a,const RuntimeBleResponse *event)
 {
+ if(event->length>=6 && event->length<=6+RUNTIME_COMMAND_MAX && event->data[0]==3) {query_reply(a,event);return;}
+ if(event->length>=5 && event->data[0]==2) {
+  RuntimeBleRequest response={.op=W_BLE_SERVER_VALUE,.length=8};RuntimeBleResponse ignored;
+  memcpy(response.data,event->data,5);
+  unsigned op=event->data[2],result=management_run(a,event,&response,visible);
+  if(!result && op==8 && (!management_armed || management_start_pending))result=1;
+  if(result)response.length=8;
+  response.data[5]=(uint8_t)result;
+  if(!control(a,&response,&ignored) && !result){
+   if(op==7)management_armed=1;
+   if(op==8){management_armed=0;management_start_pending=1;management_start_at=a->millis();}
+  }
+  return;
+ }
  if(event->length!=5 || event->data[0]!=1)return;
  unsigned kind=event->data[2],offset=event->data[3]|(event->data[4]<<8);
+ if(!offset && kind>=1 && kind<=7 && a->version>=0x1002c && a->size>=offsetof(RuntimeApi,sensor_demand)+sizeof(a->sensor_demand) && a->sensor_demand)
+  a->sensor_demand(sensor_need_kind(kind==7?RUNTIME_SENSOR_FLICKER:kind),1);
  RuntimeBleRequest r={.op=W_BLE_SERVER_VALUE,.length=8};RuntimeBleResponse s;
  memcpy(r.data,event->data,5);int error=RUNTIME_SENSOR_INVALID;
  if((kind>=1 && kind<=6 && !offset) || (kind==8 && offset<=12)) {
@@ -105,8 +150,8 @@ static void reply(const RuntimeApi *a,const RuntimeBleResponse *event)
   }
  } else if(kind==7 && offset<512) {
   error=0;
-  if(!offset)error=a->flicker_cached(&waveform,sizeof(waveform));
-  else if(!waveform.count)error=RUNTIME_SENSOR_BUSY;
+  if(!offset){query_size=0;error=a->flicker_cached(&waveform,sizeof(waveform));}
+  else if(query_size || !waveform.count)error=RUNTIME_SENSOR_BUSY;
   if(!error && offset>=waveform.count)error=RUNTIME_SENSOR_INVALID;
   if(!error) {
    unsigned count=waveform.count-offset;if(count>100)count=100;
@@ -139,4 +184,11 @@ void ble_console_poll(const RuntimeApi *a)
   if(!control(a,&r,&s) && !s.advertising)(void)advertise(a);
  }
  draw(a);
+}
+
+int ble_console_take_recorder_start(const RuntimeApi *a)
+{
+ if(!management_start_pending || (uint32_t)(a->millis()-management_start_at)<750U)return 0;
+ management_start_pending=0;
+ return visible && connected && recorder_start_check(a)==0;
 }

@@ -16,5 +16,10 @@ int spectrum_hold_cycle(const RuntimeApi *api);
 void spectrum_hold_abort_pending(void);
 
 int spectrum_display_is_held(void);
+int spectrum_display_plant_recording(void);
+void spectrum_display_plant_record_toggle(const RuntimeApi *api);
 
 void spectrum_display_charging(const RuntimeApi *,const RuntimePowerReading *,int known,uint32_t now,int force);
+void spectrum_display_boot_clock(const RuntimeApi *,int64_t utc_ms,int32_t tz_min,
+                                 int rtc_valid,uint32_t elapsed_ms,uint32_t duration_ms,
+                                 int armed,const RuntimePowerReading *,int power_known,int force);

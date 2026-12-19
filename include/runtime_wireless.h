@@ -22,6 +22,7 @@
 #define W_BLE_PASSKEY_INPUT 2
 #define W_BLE_PASSKEY_DISPLAY 3
 #define W_BLE_PASSKEY_CONFIRM 4
+#define W_WIFI_SAVED_MAX 3U
 #define W_WIFI_MODE_STA 1U
 #define W_WIFI_MODE_AP 2U
 #define W_WIFI_MODE_APSTA 3U
@@ -31,13 +32,14 @@ enum {
  W_WIFI_SCAN_START,W_WIFI_SCAN_RESULT,W_WIFI_SET_POWER_SAVE,W_WIFI_SET_TX_POWER,
  W_WIFI_SET_CHANNEL,W_WIFI_SET_MAC,W_WIFI_SET_IPV4,W_WIFI_SET_HOSTNAME,
  W_WIFI_AP_CLIENTS,W_WIFI_SCAN_STOP,W_WIFI_SET_COUNTRY,W_WIFI_SET_PROTOCOL,W_WIFI_SET_BANDWIDTH,
- W_WIFI_SET_MODE,W_WIFI_SAVE_NETWORK,W_WIFI_RESTORE_NETWORK,W_WIFI_FORGET_NETWORK
+ W_WIFI_SET_MODE,W_WIFI_SAVE_NETWORK,W_WIFI_RESTORE_NETWORK,W_WIFI_FORGET_NETWORK,W_WIFI_DISCOVERY,
+ W_WIFI_SAVED_LIST,W_WIFI_SAVED_DELETE,W_WIFI_SAVED_CHECK
 };
 typedef struct {
  uint32_t op, mode;
  uint32_t channel, hidden, max_clients, auth; /* auth: 0=open, 1=WPA2-PSK */
  uint32_t index, active, dwell_ms;
- int32_t value; /* power save: 0=off,1=min,2=max; TX power: quarter dBm */
+ int32_t value; /* power save: 0=off,1=min,2=max; TX power: quarter dBm; discovery: TCP port or 0 to stop */
  uint8_t ssid[32], password[64], mac[6], reserved[2];
  uint32_t ssid_len, password_len;
  /* IPv4 octets in network order, independent of host integer endianness.

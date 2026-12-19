@@ -68,9 +68,11 @@ __attribute__((optimize("O3")))
 #endif
 void spectrum_display_charging(const RuntimeApi *api,const RuntimePowerReading *p,int known,uint32_t now,int force)
 {
- static uint32_t last,fish_started,previous_state;
- static int painted;
- if(force)painted=0;
+ static uint32_t last,fish_started,previous_state,temp_sample_at;
+ static int painted,previous_temp_warning;
+ static int32_t previous_temp_tenths;
+ static int32_t filtered_temp,shown_temp_tenths=INT32_MIN;
+ if(force){painted=0;shown_temp_tenths=INT32_MIN;}
  if(!api->display_draw || !(api->capabilities&RUNTIME_CAP_DISPLAY))return;
  int valid=known && (p->flags&RUNTIME_POWER_BATTERY_VALID) && p->percentage<=100;
  int usb=known && (p->flags&RUNTIME_POWER_USB),host=usb && (p->flags&RUNTIME_POWER_USB_HOST);
@@ -79,7 +81,25 @@ void spectrum_display_charging(const RuntimeApi *api,const RuntimePowerReading *
  unsigned serial_known=known && (p->flags&RUNTIME_POWER_SERIAL_STATUS);
  unsigned state=energy | (valid<<7) | (usb<<8) | (host<<9) |
   (charging<<10) | (rx<<11) | (serial_known<<12);
- int full=!painted || state!=previous_state;
+ int32_t temp=usb && api->version>=0x00010024U?p->battery_temp_mc:INT32_MIN;
+ int temp_warning=0;
+ if(temp==INT32_MIN)shown_temp_tenths=INT32_MIN;
+ else {
+  if(shown_temp_tenths==INT32_MIN || temp_sample_at!=p->timestamp_ms) {
+   /* Follow each 1 Hz ADC sample once, regardless of the animation rate. */
+   if(shown_temp_tenths==INT32_MIN)filtered_temp=temp;
+   else filtered_temp+=(temp-filtered_temp)/4;
+   temp_sample_at=p->timestamp_ms;
+   if(shown_temp_tenths==INT32_MIN ||
+      filtered_temp-shown_temp_tenths*100>=200 ||
+      shown_temp_tenths*100-filtered_temp>=200)
+    shown_temp_tenths=(filtered_temp+(filtered_temp<0?-50:50))/100;
+  }
+  if(charging)temp_warning=temp<0?-1:temp>45000;
+ }
+ int32_t temp_tenths=shown_temp_tenths;
+ int full=!painted || state!=previous_state ||
+  temp_tenths!=previous_temp_tenths || temp_warning!=previous_temp_warning;
  uint32_t since_last=now-last;
  if(!full && (!charging || since_last<CHARGE_FRAME_MS))return;
  if(!painted)fish_started=now;
@@ -101,6 +121,21 @@ void spectrum_display_charging(const RuntimeApi *api,const RuntimePowerReading *
   if(valid)*number(percent,p->percentage)=0;
   unsigned w=charge_width(percent,72);
   n=charge_text(glyphs,n,20,12,"tinySpec",10,0x8492);
+  if(temp_tenths!=INT32_MIN) {
+   char label[16]="BAT ";
+   char *suffix=label+4;
+   if(temp_tenths<0)*suffix++='-';
+   unsigned magnitude=temp_tenths<0?-temp_tenths:temp_tenths;
+   suffix=number(suffix,magnitude/10);
+   *suffix++='.';
+   *suffix++='0'+magnitude%10;
+   *suffix++=' ';
+   *suffix++='C';
+   *suffix=0;
+   uint16_t color=temp_warning?0xfd65:0xd73c;
+   n=charge_text(glyphs,n,121,12,label,10,color);
+   if(temp_warning)n=charge_text(glyphs,n,202,12,temp_warning<0?"TOO COLD":"TOO HOT",10,color);
+  }
   n=charge_text(glyphs,n,21,42,percent,72,0xf7be);
   if(valid)n=charge_text(glyphs,n,24+w,84,"%",24,0xa534);
   n=charge_text(glyphs,n,23,120,charging?"Charging":usb?"USB powered":"Unplugged",10,0x97da);
@@ -211,7 +246,7 @@ void spectrum_display_charging(const RuntimeApi *api,const RuntimePowerReading *
  }
  if(stream && api->display_stream_end())goto stream_failed;
  last=full?now:now-since_last%CHARGE_FRAME_MS;
- previous_state=state;painted=1;
+ previous_state=state;previous_temp_tenths=temp_tenths;previous_temp_warning=temp_warning;painted=1;
  return;
 
 stream_failed:

@@ -40,8 +40,11 @@ int rc = api->wifi_control(&request, sizeof(request), &response, sizeof(response
 | `W_WIFI_SET_PROTOCOL` | `mode=1 STA / 2 AP`；`value` 位掩码 1=b、2=g、4=n，可组合1..7。 |
 | `W_WIFI_SET_BANDWIDTH` | `mode=1 STA / 2 AP`；`value=20/40` MHz，受协议及 AP/地区能力限制。 |
 | `W_WIFI_SET_MODE` | API 1.10。mode=1/2/3，仅允许切换到本次 OPEN 已创建的接口；例如 OPEN APSTA 后切换 STA 可关闭热点而保留 STA。最初仅 OPEN STA 时要使用 AP，需 CLOSE 后重新 OPEN APSTA。 |
-| `W_WIFI_SAVE_NETWORK` | API 1.10。仅在 STA 已连接并取得 IP 时保存当前 SSID/密码至 Runtime NVS `app_wifi/station`；不会向 App 返回密码。写入/提交失败返回 ERROR。 |
-| `W_WIFI_RESTORE_NETWORK` | API 1.10。读取已保存的配置并异步连接；没有记录返回 AGAIN。最终结果仍通过 STATUS 确认。 |
+| `W_WIFI_SAVE_NETWORK` | API 1.10。仅在 STA 已连接并取得 IP 时保存当前 SSID/密码至 Runtime NVS `app_wifi/station`；不会向 App 返回密码。写入/提交失败返回 ERROR。API 1.52 起同名更新、最多保存三组，满额的新 SSID 返回 LIMIT。 |
+| `W_WIFI_RESTORE_NETWORK` | API 1.10。读取已保存的配置并异步连接；没有记录返回 AGAIN。API 1.52 起按最近配置顺序依次尝试最多三个网络，取得 IP 后停止；连接失败或单次超时则尝试下一个。最终结果仍通过 STATUS 确认。 |
+| `W_WIFI_SAVED_LIST` | API 1.52。按 index (0–2) 查询已保存网络，返回 ssid、ssid_len 和 scan_count（记录数量），越界返回 AGAIN；不返回密码。 |
+| `W_WIFI_SAVED_DELETE` | API 1.52。通过 ssid 和 ssid_len 删除指定记录。连接尝试期间返回 BUSY；已经建立的 STA 连接继续工作。 |
+| `W_WIFI_SAVED_CHECK` | API 1.52。通过 ssid 和 ssid_len 检查是否可保存；同名或有空位返回 OK，三组已满且为新名称返回 LIMIT。 |
 | `W_WIFI_FORGET_NETWORK` | API 1.10。删除保存记录；不主动断开当前连接。 |
 
 Wi-Fi 驱动配置使用 RAM storage；只有 App 显式调用 SAVE_NETWORK 才把一组 SSID/密码写入 Runtime NVS。记录为固定100字节版本格式，不序列化 IDF 私有结构，不记录密码日志。当前沿用项目 NVS 配置，未另外启用加密；PHY 校准仍属于 IDF 管理。响应 auth 为 IDF Wi-Fi auth 枚举（例如0开放、3 WPA2-PSK），与 OPEN 请求中简化的 auth 取值不同。AP 默认使用 IDF 的 IPv4/DHCP server 配置；此版本仅开放 STA 静态 IPv4 配置。

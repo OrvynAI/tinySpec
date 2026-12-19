@@ -1,13 +1,5 @@
 /* Page 9: paired, App-owned measurements; Runtime owns acquisition/CNN. */
 #include "glass_photopic.h"
-/* Freestanding App has no libgcc division helpers. Shift/subtract is bounded. */
-static uint64_t glass_div(uint64_t n,uint64_t d)
-{
- if(!d)return 0;
- uint64_t q=0,r=0;
- for(unsigned i=64;i;i--){unsigned carry=(unsigned)(r>>63);r=(r<<1)|((n>>(i-1))&1);if(carry || r>=d){r-=d;q|=1ULL<<(i-1);}}
- return q;
-}
 typedef struct {
  uint16_t spd[51];
  uint64_t photopic,blue,nir,uv;
@@ -41,7 +33,7 @@ static int glass_read(const RuntimeApi *api,GlassSample *out)
     !c.values[11] || c.values[11]==UINT32_MAX || !c.values[12])return 0;
  int64_t x=c.values[0],y=c.values[1],den=-2*x+12*y+3000000;
  if(x<=0 || y<=0 || x+y>=1000000 || den<=0)return 0;
- *out=(GlassSample){.lux=c.values[11],.stamp=s.timestamp_ms,.model=s.model_id,.calibration=c.values[12],.u=(int32_t)(glass_div(4000000ULL*x,(uint64_t)den)),.v=(int32_t)(glass_div(9000000ULL*y,(uint64_t)den))};
+ *out=(GlassSample){.lux=c.values[11],.stamp=s.timestamp_ms,.model=s.model_id,.calibration=c.values[12],.u=(int32_t)(spectrum_div(4000000ULL*x,(uint64_t)den)),.v=(int32_t)(spectrum_div(9000000ULL*y,(uint64_t)den))};
  for(unsigned i=0;i<401;i++) {
   if(!(i&7))out->spd[i/8]=s.values[i];
   out->photopic+=(uint64_t)s.values[i]*glass_photopic[i]*((i==0 || i==400)?1:2);
@@ -49,13 +41,13 @@ static int glass_read(const RuntimeApi *api,GlassSample *out)
  }
  if(out->photopic<=0 || !r.integration_us || !r.gain_milli)return 0;
  /* Narrow NIR channel, not a total solar/thermal rejection estimate. */
- if(r.values[3]>=20)out->nir=glass_div(glass_div((uint64_t)r.values[3]*1000000000000ULL,r.integration_us),r.gain_milli);
+ if(r.values[3]>=20)out->nir=spectrum_div(spectrum_div((uint64_t)r.values[3]*1000000000000ULL,r.integration_us),r.gain_milli);
  if(runtime_has_uv(api) && !api->sensor_cached(RUNTIME_SENSOR_UV,&u,sizeof(u)) && u.count &&
     !(u.flags&RUNTIME_SENSOR_SATURATED) && u.integration_us && u.gain_milli &&
     (glass_state==0 || (int32_t)(u.timestamp_ms-glass_requested)>0) &&
     (uint32_t)(api->millis()-u.timestamp_ms)<2000) {
   out->uv_valid=1;
-  out->uv=u.values[0]>=20?glass_div(glass_div((uint64_t)u.values[0]*1000000000000ULL,u.integration_us),u.gain_milli):0;
+  out->uv=u.values[0]>=20?spectrum_div(spectrum_div((uint64_t)u.values[0]*1000000000000ULL,u.integration_us),u.gain_milli):0;
  }
  return 1;
 }
@@ -77,9 +69,9 @@ static void glass_value(const RuntimeApi *api,unsigned row,int64_t value,int val
 static uint32_t glass_scale(void)
 {
  uint64_t a=glass_current.photopic/65535+1,b=glass_reference.photopic/65535+1;
- uint64_t ratio=glass_div((uint64_t)glass_current.lux*65536,glass_reference.lux);
+ uint64_t ratio=spectrum_div((uint64_t)glass_current.lux*65536,glass_reference.lux);
  if(ratio>6553600)ratio=6553600;
- ratio=glass_div(ratio*b,a);return ratio>6553600?6553600:(uint32_t)ratio;
+ ratio=spectrum_div(ratio*b,a);return ratio>6553600?6553600:(uint32_t)ratio;
 }
 /* Reuse the main spectrum page geometry workspace: mutually exclusive pages.
  * Four horizontal samples with analytical vertical coverage, Q8 coordinates. */
@@ -98,7 +90,7 @@ static int glass_tangent(int a,int b)
 static void glass_geometry(const GlassSample *s,unsigned offset,uint32_t scale,uint64_t peak)
 {
  int nodes[51];
- for(unsigned i=0;i<51;i++)nodes[i]=(int)glass_div((uint64_t)s->spd[i]*scale*104*256,peak<<16);
+ for(unsigned i=0;i<51;i++)nodes[i]=(int)spectrum_div((uint64_t)s->spd[i]*scale*104*256,peak<<16);
  for(unsigned i=0;i<50;i++) {
   int a=nodes[i],b=nodes[i+1],prev=i?nodes[i-1]:a,next=i<49?nodes[i+2]:b;
   int m=glass_tangent(a-prev,b-a),n=glass_tangent(b-a,next-b);
@@ -192,7 +184,7 @@ static void glass_render(const RuntimeApi *api)
  uint32_t scale=second?glass_scale():65536;
  uint64_t delta=0;
  if(second){int64_t a=glass_current.u-glass_reference.u,b=glass_current.v-glass_reference.v;
-  uint64_t square=(uint64_t)(a*a+b*b);if(square){delta=square;uint64_t next=(delta+1)/2;while(next<delta){delta=next;next=(delta+glass_div(square,delta))/2;}}}
+  uint64_t square=(uint64_t)(a*a+b*b);if(square){delta=square;uint64_t next=(delta+1)/2;while(next<delta){delta=next;next=(delta+spectrum_div(square,delta))/2;}}}
  /* Clear the metric panel when moving between the two stages. */
  RuntimeDisplayDraw clear={.op=DISPLAY_FILL_RECT,.x=204,.y=24,.data.rect={104,130}};
  if(glass_panel_stage!=second){(void)api->display_draw(&clear,sizeof(clear));glass_panel_stage=second;}
@@ -201,10 +193,10 @@ static void glass_render(const RuntimeApi *api)
   (void)glass_small(api,204,34+row*24,labels[i],0xbdf7,0);
   int64_t value=0;int ok=valid;
   if(valid)switch(i) {
-   case 0:value=glass_div(1000ULL*glass_current.lux,glass_reference.lux);break;
-   case 1:ok=glass_reference.nir>0 && glass_current.nir>0;value=ok?1000-(int64_t)glass_div(1000*glass_current.nir,glass_reference.nir):0;break;
-   case 2:ok=glass_reference.uv_valid && glass_current.uv_valid && glass_reference.uv>0 && glass_current.uv>0;value=ok?1000-(int64_t)glass_div(1000*glass_current.uv,glass_reference.uv):0;break;
-   case 3:ok=glass_reference.blue>100;value=ok?1000-(int64_t)(glass_div(1000*glass_current.blue*scale,glass_reference.blue)>>16):0;break;
+   case 0:value=spectrum_div(1000ULL*glass_current.lux,glass_reference.lux);break;
+   case 1:ok=glass_reference.nir>0 && glass_current.nir>0;value=ok?1000-(int64_t)spectrum_div(1000*glass_current.nir,glass_reference.nir):0;break;
+   case 2:ok=glass_reference.uv_valid && glass_current.uv_valid && glass_reference.uv>0 && glass_current.uv>0;value=ok?1000-(int64_t)spectrum_div(1000*glass_current.uv,glass_reference.uv):0;break;
+   case 3:ok=glass_reference.blue>100;value=ok?1000-(int64_t)(spectrum_div(1000*glass_current.blue*scale,glass_reference.blue)>>16):0;break;
    default:value=delta;break;
   }
   glass_value(api,row++,value,ok,i==4);

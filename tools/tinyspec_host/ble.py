@@ -2,7 +2,7 @@
 import asyncio
 import time
 from .common import (KINDS, InvalidResponse, TinySpecError, TransportError,
-                     kind_number, sensor_record, timeout_value, stream_options, sample_key)
+                     command_request, command_result, kind_number, sensor_record, timeout_value, stream_options, sample_key)
 
 
 def protocol():
@@ -16,7 +16,7 @@ def protocol():
 
 class BleClient:
     transport = 'ble'
-    capabilities = ('scan', 'read', 'stream', 'waveform', 'backlight')
+    capabilities = ('command', 'scan', 'read', 'stream', 'waveform', 'backlight')
 
     def __init__(self, device='', timeout=10, reconnects=1):
         self.device = device
@@ -40,9 +40,9 @@ class BleClient:
                 SERVICE in [s.lower() for s in (adv.service_uuids or [])]]
 
     async def connect(self):
+        if self.client is not None: return self
         from bleak import BleakClient as NativeClient
         Device = protocol().Device
-        if self.client is not None: return self
         # Resolve a name explicitly and reject ambiguity instead of taking the first device.
         devices = await self.scan(self.timeout)
         matches = [d for d in devices if not self.device or self.device.casefold() in
@@ -82,6 +82,52 @@ class BleClient:
                     await self.close()
                     if attempt == self.reconnects:
                         raise TransportError('BLE read failed or timed out') from error
+
+    async def command(self, op, payload=b''):
+        command_request(op, payload)
+        async with self._lock:
+            await self.connect()
+            return await asyncio.wait_for(self._exchange_command(op, payload), self.timeout)
+
+    async def _exchange_command(self, op, payload):
+        value = protocol().VALUE
+        data = bytearray()
+        token = (self.meter.sequence + 1) % 256
+        total = None
+        while True:
+            self.meter.sequence = (self.meter.sequence + 1) % 256
+            offset = len(data)
+            header = bytes([3, self.meter.sequence, op]) + offset.to_bytes(2, 'little') + bytes([token])
+            await self.client.write_gatt_char(value, header + (payload if not offset else b''), response=True)
+            while True:
+                raw = bytes(await self.client.read_gatt_char(value))
+                if raw[:6] == header:
+                    break
+                await asyncio.sleep(.03)
+            if not 12 <= len(raw) <= 212 or raw[7] or raw[10:12] != b'\0\0':
+                raise InvalidResponse('Invalid BLE command response')
+            command_result(op, raw[6], b'')
+            size = int.from_bytes(raw[8:10], 'little')
+            if total is None:
+                total = size
+            if size != total or size > 964 or offset + len(raw) - 12 > size or (len(raw) == 12 and offset < size):
+                raise InvalidResponse('Invalid BLE command fragment')
+            data.extend(raw[12:])
+            if len(data) == total:
+                return bytes(data)
+
+    async def update_exchange(self, packet):
+        value = 'c0ffee00-0054-494e-5953-504554530004'
+        async with self._lock:
+            await self.connect()
+            async def exchange():
+                await self.client.write_gatt_char(value, packet, response=True)
+                while True:
+                    response = bytes(await self.client.read_gatt_char(value))
+                    if response[:4] == packet[:4]:
+                        return response
+                    await asyncio.sleep(.03)
+            return await asyncio.wait_for(exchange(), self.timeout)
 
     async def read(self, kind='spectral'):
         number = kind_number(kind)

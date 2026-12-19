@@ -1,7 +1,7 @@
 {
   "target": "esp32c3",
   "board": "tinyspec-c3",
-  "profile_id": 1414742881,
+  "profile_id": 1414742902,
   "idf_commit": "fff9895c82d744c7237be8847347bdd1b07c6643",
   "flash_size": 4194304,
   "mmu_page": 65536,
@@ -13,16 +13,19 @@
   "irom": 1111490560,
   "drom": 1012924416,
   "text_max": 131072,
-  "rodata_max": 131072,
+  "rodata_max": 196608,
   "ram_size": 32768,
   "stack_min": 4096,
   "stack_default": 12288,
   "stack_max": 16384,
-  "api_version": 65571,
+  "api_version": 65589,
   "flash_mode": "dio",
   "flash_frequency": "40m",
   "compiler_version": "15.2.0",
-  "boot_profile_id": 1414742876,
+  "boot_profile_id": 1414742887,
+  "compatible_boot_profiles": [
+    1414742876
+  ],
   "legacy_identity_profiles": {
     "1414742835": 1414742835,
     "1414742836": 1414742835,
