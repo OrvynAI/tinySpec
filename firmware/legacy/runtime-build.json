@@ -1,13 +1,15 @@
 {
   "target": "esp32c3",
   "board": "tinyspec-c3",
-  "profile": 1414742903,
+  "profile": 1414742920,
+  "layout": "legacy",
+  "boot_profile": 1414742890,
   "idf_commit": "a602e67b0bf9ee0806dc4e1df7afc9affedf5c33",
   "idf_version": "ESP-IDF v6.2.0",
   "compiler": "riscv32-esp-elf-gcc (crosstool-NG esp-15.2.0_20251204) 15.2.0",
-  "runtime_version": "r56",
-  "sha256": "a6c3100e136354aec2367676486fad3defbc7176e24508574a5d743d9699647e",
+  "runtime_version": "r94",
+  "sha256": "bbf0c9b018de2e182ba57d5e929e7e79d213f4e9d1bfbd9b2cbffa32868c7d2d",
   "bootloader_sha256": "7fa9807f585c1ec7c4d8d4d53ed546c43e55b4cce34a09bac3b696d6628e1806",
   "partition_table_sha256": "2d2797500629a4be1aa38bcc816f4c2e5b8fcb83149b70a1aa8d46f42c4ae2f3",
-  "source_sha256": "c24045312a0da2a1a739b478aa7ae9778c5a24acee2f518616964ce83826b3f2"
+  "source_sha256": "45f31e8d3007d12c9b2b0f08ac52b0b953821ca28e812ae354a2631d228755ab"
 }

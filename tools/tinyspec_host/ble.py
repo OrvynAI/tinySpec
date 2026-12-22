@@ -27,6 +27,7 @@ class BleClient:
         self.client = None
         self.meter = None
         self._lock = asyncio.Lock()
+        self._update_link = None
 
     @staticmethod
     async def scan(timeout=10):
@@ -63,6 +64,7 @@ class BleClient:
 
     async def close(self):
         client, self.client, self.meter = self.client, None, None
+        self._update_link = None
         if client is not None: await asyncio.wait_for(client.disconnect(), self.timeout)
 
     async def __aenter__(self): return await self.connect()
@@ -116,18 +118,22 @@ class BleClient:
             if len(data) == total:
                 return bytes(data)
 
-    async def update_exchange(self, packet):
-        value = 'c0ffee00-0054-494e-5953-504554530004'
+    async def update_block_size(self):
         async with self._lock:
             await self.connect()
-            async def exchange():
-                await self.client.write_gatt_char(value, packet, response=True)
-                while True:
-                    response = bytes(await self.client.read_gatt_char(value))
-                    if response[:4] == packet[:4]:
-                        return response
-                    await asyncio.sleep(.03)
-            return await asyncio.wait_for(exchange(), self.timeout)
+            if self._update_link is None:
+                from .ble_update import BleUpdateLink
+                self._update_link=BleUpdateLink(self.client,self.timeout)
+                await self._update_link.prepare()
+            return self._update_link.block_size
+
+    async def update_exchange(self, packet):
+        await self.update_block_size()
+        async with self._lock:
+            reply=await asyncio.wait_for(self._update_link.exchange(packet),self.timeout)
+            if packet[1]==5 and len(reply)>=5 and not reply[4]:
+                await self._update_link.wait_restart()
+            return reply
 
     async def read(self, kind='spectral'):
         number = kind_number(kind)

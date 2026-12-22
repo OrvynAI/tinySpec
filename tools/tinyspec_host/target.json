@@ -1,7 +1,7 @@
 {
   "target": "esp32c3",
   "board": "tinyspec-c3",
-  "profile_id": 1414742903,
+  "profile_id": 1414742920,
   "idf_commit": "fff9895c82d744c7237be8847347bdd1b07c6643",
   "flash_size": 4194304,
   "mmu_page": 65536,
@@ -18,12 +18,15 @@
   "stack_min": 4096,
   "stack_default": 12288,
   "stack_max": 16384,
-  "api_version": 65590,
+  "api_version": 65592,
   "flash_mode": "dio",
   "flash_frequency": "40m",
   "compiler_version": "15.2.0",
-  "boot_profile_id": 1414742887,
+  "boot_profile_id": 1414742890,
   "compatible_boot_profiles": [
+    1414742889,
+    1414742888,
+    1414742887,
     1414742876
   ],
   "legacy_identity_profiles": {
@@ -52,5 +55,25 @@
   "otadata_address": 278528,
   "phy_init_address": 286720,
   "calibration_address": 61440,
-  "calibration_size": 4096
+  "calibration_size": 4096,
+  "layout": "legacy",
+  "layouts": {
+    "legacy": {},
+    "ble-v2": {
+      "profile_id": 1414742921,
+      "boot_profile_id": 1414742917,
+      "compatible_boot_profiles": [],
+      "legacy_identity_profiles": {},
+      "iap_partition_size": 458752,
+      "flash_protected_end": 524288,
+      "nvs_address": 524288,
+      "otadata_address": 540672,
+      "phy_init_address": 548864,
+      "runtime_address": 589824,
+      "runtime_partition_size": 3604480,
+      "app_region_size": 1507328,
+      "runtime_region_size": 2097152,
+      "app_region_offset": 2097152
+    }
+  }
 }

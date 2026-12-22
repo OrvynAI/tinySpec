@@ -42,6 +42,17 @@ static inline int app_blue_page_supported(const RuntimeApi *api)
         api->size>=offsetof(RuntimeApi,spectrum_cached)+sizeof(api->spectrum_cached) &&
         api->spectrum_cached && api->sensor_cached;
 }
+static inline int app_page_supported(const RuntimeApi *api,unsigned page)
+{
+ if(page==APP_PAGE_IR)return app_ir_preference(api,-1)>=0;
+ if(page==APP_PAGE_FLASH)return app_flash_page_preference(api,SETTINGS_FLASH_PAGE_READ)>=0;
+ if(page==APP_PAGE_BLUE_LIGHT)return app_blue_page_supported(api);
+ if(page==3)return (api->capabilities&RUNTIME_CAP_WIFI)!=0;
+ if(page==6)return (api->capabilities&RUNTIME_CAP_BLE)!=0 && api->ble_control!=0;
+ return page<SETTINGS_PAGE_COUNT &&
+  (page!=4 || runtime_has_uv(api)) &&
+  (page!=8 || (api->version>=0x10021 && api->plant_focus && api->plant_cached));
+}
 static inline int app_page_visible(const RuntimeApi *api,const RuntimeSettings *s,unsigned page)
 {
  if(page==APP_PAGE_IR){int32_t ir=app_ir_preference(api,-1);return ir>=0 && !(ir&1);}
@@ -79,6 +90,20 @@ static inline unsigned app_next_page(const RuntimeApi *api,const RuntimeSettings
   for(unsigned step=1;step<=SETTINGS_ALL_PAGE_COUNT;step++){
    unsigned next=order[(i+step)%SETTINGS_ALL_PAGE_COUNT];
    if(app_page_visible(api,s,next))return next;
+  }
+ }
+ return 3;
+}
+
+static inline unsigned app_previous_page(const RuntimeApi *api,const RuntimeSettings *s,unsigned page)
+{
+ if(page==6)page=3;
+ unsigned order[SETTINGS_ALL_PAGE_COUNT];
+ app_page_order(s,app_ir_preference(api,-1),app_page_layout(api,SETTINGS_PAGE_LAYOUT_READ,0),order);
+ for(unsigned i=0;i<SETTINGS_ALL_PAGE_COUNT;i++)if(order[i]==page) {
+  for(unsigned step=1;step<=SETTINGS_ALL_PAGE_COUNT;step++) {
+   unsigned previous=order[(i+SETTINGS_ALL_PAGE_COUNT-step)%SETTINGS_ALL_PAGE_COUNT];
+   if(app_page_visible(api,s,previous))return previous;
   }
  }
  return 3;

@@ -48,7 +48,7 @@ typedef struct {
 static inline RuntimeSettings runtime_settings_default(void)
 {
  return (RuntimeSettings){.version=SETTINGS_VERSION,.battery_percent=1,.blue_percent=1,.backlight_auto=1,.manual_permille=125,
-  .boot_confirm=1,.idle_timeout_s=300,.start_page=8,.double_click_record=1,.hold_window_ms=3000,
+  .boot_confirm=1,.show_chromaticity=1,.idle_timeout_s=300,.start_page=8,.double_click_record=1,.hold_window_ms=3000,
   .page_order={0,9,8,7,5,1,4,2,3,6}};
 }
 /* Expand the persisted legacy order, IR slot and analysis-page slots. */

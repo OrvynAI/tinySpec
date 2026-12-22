@@ -44,7 +44,7 @@ class UsbClient:
 
     def _profile(self):
         _, sdk = backend()
-        if self.release: return sdk.description(self.release)['profile']
+        if self.release: return next(iter(sdk.descriptions(sdk.description(self.release)).values()))['profile']
         root = Path(__file__).resolve().parents[2]
         path = Path(__file__).with_name('target.json')
         if not path.is_file(): path = root/'targets/esp32c3/profile.json'
@@ -52,9 +52,19 @@ class UsbClient:
 
     def connect(self):
         if self.client is not None: return self
-        device, _ = backend()
-        self.args = SimpleNamespace(p=self._profile(), port=self.port, baud=115200,
+        device, sdk = backend()
+        profile=self._profile()
+        self.args = SimpleNamespace(p=profile, port=self.port, baud=115200,
                                     stop_timeout=self.timeout, connect_timeout=self.timeout)
+        if self.release:
+            self.args.__dict__.update(sdk.connection_options(sdk.description(self.release),self.release))
+        elif 'layouts' in profile:
+            self.args.layout='auto'
+            self.args.layout_profiles={}
+            for name,overrides in profile['layouts'].items():
+                candidate={k:v for k,v in profile.items() if k!='layouts'}
+                candidate.update(overrides); candidate['layout']=name
+                self.args.layout_profiles[name]=candidate
         client = device.Client(self.args)
         client.on_event = self._event
         try:
@@ -172,11 +182,11 @@ class UsbClient:
         if target not in ('runtime', 'app'): raise ValueError('Update target must be runtime or app')
         if self.release is None: raise ValueError('Select an SDK release with --release or TINYSPEC_SDK')
         data = sdk.runtime_release(self.release) if target == 'runtime' else sdk.description(self.release)
-        app = data['official_app']
+        app = next(iter(sdk.descriptions(data).values()))['official_app']
         args = SimpleNamespace(action=target+'-install', package=package, app=app, port=self.port,
                                baud=115200, stop_timeout=self.timeout, connect_timeout=self.timeout)
         if target == 'app' and not package:
-            args.package = str(self.release/'firmware'/f'{app}.xapp')
+            args.package = 'official'
         # sdk.device_action owns the exclusive connection and rechecks local and device contracts.
         self.close()
         with contextlib.redirect_stdout(self.progress): sdk.device_action(data, args, self.release)

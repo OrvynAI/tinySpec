@@ -5,6 +5,7 @@ import os
 import struct
 
 from .common import InvalidResponse, kind_number, sensor_record
+from .connection import connection_requests, mqtt_requests
 
 SETTINGS_FIELDS = (
     'version battery_percent blue_percent backlight_auto manual_permille idle_timeout_s '
@@ -17,7 +18,7 @@ RECORDER_FIELDS = (
 ).split()
 PUBLIC_COMMANDS = {
     'command', 'read', 'waveform', 'backlight', 'settings', 'network', 'recorder',
-    'board', 'boot', 'app', 'flash', 'live', 'info',
+    'board', 'boot', 'app', 'flash', 'live', 'info', 'ha', 'connection', 'mqtt',
 }
 
 
@@ -49,6 +50,32 @@ def operation(args, device):
     command, action = args.command, args.action
     if command == 'command':
         return {'hex': (yield args.op, bytes.fromhex(args.hex)).hex()}
+    if command == 'connection':
+        return (yield from connection_requests(action,link=args.link,mode=args.data_mode))
+    if command == 'mqtt':
+        options=dict(mode=args.data_mode)
+        if action=='configure':
+            tls=args.mqtt_transport=='tls'
+            if tls and not args.ca:raise ValueError('Supply --ca for TLS')
+            password=os.environ[args.password_env] if args.password_env else getpass.getpass('MQTT password: ')
+            options.update(broker=args.broker,port=args.broker_port,interval_s=args.interval_s if args.interval_s is not None else 10,username=args.username,password=password,ca=args.ca.read_bytes() if tls else None,tls=tls)
+        return (yield from mqtt_requests(action,**options))
+    if command == 'ha':
+        if action in ('live-status', 'live-enable', 'live-disable'):
+            request = b'' if action == 'live-status' else bytes([action == 'live-enable'])
+            enabled, = unpack('<B', (yield 0x8f, request))
+            if enabled > 1:
+                raise InvalidResponse('Invalid live BTHome setting')
+            return {'enabled': bool(enabled)}
+        request = b''
+        if action == 'configure':
+            if args.interval_s is None or not 15 <= args.interval_s <= 3600:
+                raise ValueError('Supply --interval-s between 15 and 3600')
+            request = struct.pack('<H', args.interval_s)
+        elif action in ('start', 'cancel'):
+            request = bytes([action == 'start'])
+        interval, armed = unpack('<HB', (yield 0x8e, request))
+        return {'interval_s': interval, 'armed': bool(armed)}
     if command == 'info':
         version_info = yield 1, b''
         fields = unpack('<11I', (yield 2, b''))
@@ -163,7 +190,8 @@ def operation(args, device):
         op = {'status': 0, 'configure': 1, 'start': 2, 'read': 3}[action]
         data = bytes([op])
         if op in (1, 3):
-            values = (args.interval_s, args.flush_samples) if op == 1 else (args.batch, args.row)
+            interval = 30 if args.interval_s is None else args.interval_s
+            values = (interval, args.flush_samples) if op == 1 else (args.batch, args.row)
             if any(not 0 <= value <= 0xffffffff for value in values):
                 raise ValueError('Recorder parameters must be unsigned 32-bit integers')
             data += struct.pack('<2I', *values)
@@ -201,12 +229,13 @@ def operation(args, device):
         return {'timestamp_ms': timestamp, 'values': values}
 
 
-def upload_app(path):
+def upload_app(path, block_size=236):
     """Wire transaction shared by USB, BLE and Wi-Fi update adapters."""
     from pathlib import Path
     from secrets import randbelow
     from zlib import crc32
 
+    if block_size not in (236,1024):raise ValueError("unsupported App update block size")
     if not path:
         raise ValueError('update app requires --package')
     image = Path(path).read_bytes()
@@ -225,7 +254,7 @@ def upload_app(path):
         command_result(op, response[4], response[5:])
 
     yield from request(3, struct.pack('<II', len(image), crc32(image)))
-    for offset in range(0, len(image), 236):
-        yield from request(4, struct.pack('<I', offset) + image[offset:offset + 236])
+    for offset in range(0, len(image), block_size):
+        yield from request(4, struct.pack('<I', offset) + image[offset:offset + block_size])
     yield from request(5)
     return {'committed': True, 'bytes': len(image)}

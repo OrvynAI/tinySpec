@@ -112,11 +112,10 @@ const TinySpecData = (() => {
       return zone>=-720 && zone<=840?{zone}:null;
     }
     if(bytes.byteLength!==60 || bytes.getUint32(4,true)!==1 || bytes.getUint32(8,true)>1)return null;
-    const offset=bytes.getBigInt64(36,true),error=bytes.getUint32(48,true);
+    const offset=bytes.getBigInt64(36,true);
     return {valid:!!bytes.getUint32(8,true),sources:bytes.getUint32(12,true),interval:bytes.getUint32(16,true),
       utcMs:Number(bytes.getBigInt64(20,true)),lastSyncMs:Number(bytes.getBigInt64(28,true)),
-      offsetMs:offset===-(1n<<63n)?null:Number(offset),driftPpm:bytes.getInt32(44,true),
-      errorMs:error===0xffffffff?null:error,samples:bytes.getUint32(52,true),source:bytes.getUint32(56,true)};
+      offsetMs:offset===-(1n<<63n)?null:Number(offset),source:bytes.getUint32(56,true)};
   }
   return {rtcRequest,rtcReply,plantFrame,plantDose,batteryPercent,displaySpectrum,spectrumRange,spectrumColors,names,waveIndices,wavelengths,smoothSpectrum,frame,good,metrics,csvCell,csv,json,filter};
 })();
@@ -130,10 +129,6 @@ if(typeof document!=='undefined') (async()=>{
     "当前设备时间": "Device time",
     "最近同步": "Last sync",
     "同步前偏差": "Offset before sync",
-    "漂移率": "Drift rate",
-    "预计时钟误差": "Estimated clock error",
-    "学习次数": "Learning samples",
-    "学习中": "Learning",
     "自动同步来源": "Automatic sync sources",
     "USB 主机": "USB host",
     "蓝牙主机": "Bluetooth host",
@@ -811,9 +806,6 @@ if(typeof document!=='undefined') (async()=>{
     renderRtcTime();
     $('rtc-last-sync').textContent=rtcTime(state.lastSyncMs,rtcZone)+(state.lastSyncMs && source?' · '+t(source):'');
     $('rtc-offset').textContent=state.offsetMs===null?'—':state.offsetMs+' ms';
-    $('rtc-drift').textContent=state.samples?state.driftPpm+' ppm':'—';
-    $('rtc-error').textContent=state.errorMs!==null?'±'+state.errorMs+' ms':state.valid && state.samples<3?t('学习中'):'—';
-    $('rtc-samples').textContent=state.samples;
   }
   function renderRtcConfig(){
     for(const [bit,id] of rtcSources)$('rtc-'+id).checked=!!(rtcStatus.sources&bit);

@@ -5,10 +5,14 @@ import tempfile
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
-def load(target='esp32c3', board='tinyspec-c3'):
+def load(target='esp32c3', board='tinyspec-c3', layout=None):
     if (target, board) != ('esp32c3', 'tinyspec-c3'):
         raise ValueError(f'Unsupported target/board: {target}/{board}')
     p = json.loads((ROOT/'targets'/target/'profile.json').read_text())
+    choices=p.pop('layouts',{'legacy':{}})
+    name=layout or p.get('layout','legacy')
+    if name not in choices: raise ValueError('Unknown Flash layout: '+str(name))
+    p.update(choices[name]); p['layout']=name
     validate(p)
     return p
 
@@ -21,8 +25,15 @@ def validate(p):
     assert isinstance(p['legacy_identity_profiles'], dict)
     assert all(k.isdecimal() and 0 < int(k) <= 0xffffffff and type(v) is int and 0 < v <= 0xffffffff
                for k,v in p['legacy_identity_profiles'].items())
-    assert p['iap_partition_size']==0x30000
-    assert p['flash_protected_end']==0x40000
+    expected={
+        'legacy':(0x30000,0x40000,0x40000,0x44000,0x46000,0x60000,0x3a0000,0x220000),
+        'ble-v2':(0x70000,0x80000,0x80000,0x84000,0x86000,0x90000,0x370000,0x170000),
+    }
+    name=p.get('layout','legacy')
+    assert name in expected
+    assert tuple(p[k] for k in ('iap_partition_size','flash_protected_end','nvs_address','otadata_address',
+        'phy_init_address','runtime_address','runtime_partition_size','app_region_size'))==expected[name]
+    assert p['runtime_region_size']==(0x200000 if name=='ble-v2' else 0x180000) and p['flash_size']==0x400000
     assert 0x10000+p['iap_partition_size']==p['flash_protected_end']
     assert p['calibration_size']==0x1000
     assert p['calibration_address']%0x1000==0
@@ -75,3 +86,37 @@ runtime,app,ota_0,0x{p['runtime_address']:x},0x{p['runtime_partition_size']:x},
     write(d/'sdkconfig.defaults',defaults+f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{d / "partitions.csv"}"\n')
     write(d/'profile.json',json.dumps(p,indent=2)+'\n')
     return d
+
+
+def build_base(p):
+    base=ROOT/'build'/p['target']/p['board']
+    return base if p.get('layout','legacy')=='legacy' else base/'layouts'/p['layout']
+
+def matches_device(p, info, fields):
+    """Exact storage contract matching before any erase or layout selection."""
+    if len(info)!=60 or len(fields)!=11 or info[0]!=1: return False
+    version,target,identity,mode=fields[:4]
+    boot=identity if version==2 else p.get('legacy_identity_profiles',{}).get(str(identity)) if version==1 else None
+    if target!=2 or mode not in (1,2) or mode!=info[1]: return False
+    if boot not in (p['boot_profile_id'],*p.get('compatible_boot_profiles',[])): return False
+    if tuple(fields[6:9])!=(p['runtime_region_size'],p['app_region_offset'],p['app_region_size']): return False
+    import struct
+    expected=(0x10000,p['iap_partition_size'],p['runtime_address'],p['runtime_region_size']) if mode==1 else (
+        p['runtime_address'],p['runtime_partition_size'],0x10000,p['iap_partition_size'])
+    return struct.unpack_from('<4I',info,4)==expected
+
+
+def available_profiles(a):
+    frozen=getattr(a,'layout_profiles',None)
+    return frozen if frozen is not None else {name:load(getattr(a,'target','esp32c3'),getattr(a,'board','tinyspec-c3'),name) for name in ('legacy','ble-v2')}
+
+def select_layout(a,p):
+    """Keep artifact selection inside a factory snapshot when one is active."""
+    name=p.get('layout','legacy');bases=getattr(a,'layout_bases',None)
+    if bases is not None:
+        if name not in bases: raise ValueError('Layout not included in frozen firmware snapshot')
+        base=Path(bases[name])
+    else:
+        base=build_base(p)
+    a.p=p;a.base=base
+    return base

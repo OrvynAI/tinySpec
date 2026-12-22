@@ -11,5 +11,5 @@ typedef struct {
  uint16_t history[IR_HISTORY]; /* Oldest to newest in the cached reading. */
 } RuntimeIrReading;
 /* Page preference encodes insertion index * 2 plus the hidden bit. */
-#define IR_PAGE_DEFAULT 10
+#define IR_PAGE_DEFAULT 11 /* Hidden until enabled by the user; insertion index 5. */
 #define IR_PAGE_PREF_MAX 21

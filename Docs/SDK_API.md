@@ -16,7 +16,7 @@ Wi-Fi/BLE/socket各操作的字段、单位和事件顺序见 [无线接口契�
 | 光谱与光质 | spectrum_cached / light_quality_cached | 401点相对SPD；Ri/Ra、Duv、EML、CS、PPFD独立有效标记 |
 | 植物 | plant_cached / plant_focus | 独立P01模型；focus开启后台推理；DLI12不是日累计 |
 | 电源 | power_read | 后台1Hz缓存，电量为电压曲线估计 |
-| 待机 | standby / take_sleep_state / save_sleep_state | 深睡不返回，重新启动；只有1字节App状态，读取一次 |
+| 待机 | standby / standby_timer / wake_source / take_sleep_state / save_sleep_state | 普通待机深睡后重新启动；定时待机按 IAP 能力自动选择深睡或浅睡；只有1字节App状态，读取一次 |
 | 无线 | radio_scan / wifi_control / ble_control / net_control | 有界扫描或状态/事件轮询；无线控制只允许入口任务调用 |
 | 记录 | recorder_control | 低功耗循环原始通道记录；RUN前关闭Wi-Fi/BLE；新镜像可能覆盖旧记录 |
 | 设置 | settings_control | 入口任务调用；完整校验记录并持久提交后应用；当前字段围绕官方App |
@@ -98,7 +98,7 @@ USB 维护、标定写回和主动无线扫描继续走原 USB 命令。网页�
 
 `sensor_demand(SENSOR_NEED_IR, 0)` 让 Runtime 工作任务独占 TCS3448 的连续 NIR/VIS 采样。离开页面、关闭屏幕或结束 App 时撤销该需求。使用 `ir_cached` 读取最新快照，包含背景扣除后的相对 counts、背景、峰值和从旧到新排列的波形。初始档位为 2.002 ms、64×，自动增益覆盖 0.5×–2048×。在未饱和时根据 NIR 与 VIS 的较大读数直接估算目标档位，饱和时快速降档后复测。波形最多 64 个积分样点，约 128 ms。
 
-`ir_preference(-1)` 读取红外页的显示和位置设置。写入值为插入位置（0–10）乘以 2，再加隐藏位（0 表示显示）。热点 Web 的 `/api/settings` 使用可选 `ir_page` 字段，原有 `page_order` 和 v7 设置布局适用于旧客户端与已安装 IAP。
+`ir_preference(-1)` 读取红外页的显示和位置设置。写入值为插入位置（0–10）乘以 2，再加隐藏位（0 表示显示）。默认值为 11（位置 5、隐藏），用户可在热点 Web 的页面设置中启用 IR Test；已保存的用户选择保持不变。热点 Web 的 `/api/settings` 使用可选 `ir_page` 字段，原有 `page_order` 和 v7 设置布局适用于旧客户端与已安装 IAP。
 
 ## API 1.48：STA 设备发现
 
@@ -145,6 +145,10 @@ USB Runtime、BLE v3 和 Wi-Fi 共用公共操作码 `0x69`，是否支持以 `0
 | `0x8B` | 工厂标定写入，单字节确认标志加 56 字节系数结构，可附 32 字节 NUL 结尾批号 | 空。保持 IAP 保护、有效记录锁定和扩展系数确认条件 |
 | `0x8C` | RTC 查询、同步及配置，按能力位图检测；详见 [RTC 接口](RTC.md) | 56 字节 RTC v1 状态 |
 | `0x8D` | 完整页面顺序，空请求读取，13 字节页面 ID 排列写入，按能力位图检测 | 13 字节实际保存顺序 |
+| `0x8E` | HA 低功耗监测。空请求读取，`01` 启动，`00` 取消尚未启动的会话，两字节 LE 保存采样间隔（15–3600 秒） | `interval_s:u16le`、`armed:u8` |
+| `0x8F` | Bluetooth 页 BTHome 实时广播。空请求读取，`01` 开启，`00` 关闭。保存为独立配置，默认为关闭 | `enabled:u8` |
+| `0x90` | 原生 MQTT TCP/TLS 配置：空读取；`0A transport` 选择 TCP=0 / verified TLS=1（r93+），需先禁用；`09 mode` 选择 full=0 / compact=1，需先禁用；字段与 CA 分片见 HA 项目配置工具。写入前关闭发布，保存后显式开启 | v3 脱敏状态 72 字节（flags bit2=compact、bit3=TCP，未设则 TLS）；v2 状态兼容按 TLS 读取；旧配置保留 TLS，TLS 启用需要 CA、TCP 不需要；新配置默认 compact，旧配置保持 full；`08` 诊断为四个 int32：TLS 错误、TLS 栈错误、证书标志、工作阶段 |
+| `0x91` | 统一连接状态，只读空请求；USB / Wi-Fi / BLE 相同 | 96 字节：前 72 为 0x90 脱敏状态，72=版本1，73=有效位（Wi-Fi/BLE/BTHome），74=Wi-Fi 模式，75=Wi-Fi connected/has_ip 位，76=BLE ready/advertising/connected 位，77=BTHome开关，78–79保留，80–83 IP，84–87 RSSI int32，88–91原因 int32，92–95设备毫秒 uint32；整数 LE |
 
 `0x80` 写入成功表示 NVS 已提交。连接网络需另发 `0x85 01`，以 `0x85 00` 的 `has_ip` 确认取得地址。发起切换时 BLE 或旧 STA 连接可能断开。清除只删除持久凭据。自主记录启动需要拔除 Type-C 并由运行中的 App 协作进入记录模式，启动后关闭无线链路。
 
@@ -170,3 +174,14 @@ USB `0x49` 无参数时查询页面状态，携带 1 字节页面 ID 时将请�
 ## API 1.54：公共页面排序命令
 
 `0x8D` 通过 BLE 与 USB 共用的 Runtime 公共命令提供完整页面顺序。写入必须包含 ID 0–12 各一次，重复、越界或长度错误返回 4，其他保存失败返回 7。保存保留页面可见性、启动页及其他设置。连接页（ID 3、6）仍为同一页面的 Wi-Fi/Bluetooth 两个标签。旧客户端仍可使用原 10 项顺序。
+
+## API 1.56：定时休眠与 IAP 兼容
+
+API 1.55 在 `RuntimeApi` 末尾追加 `standby_timer(delay_ms, flags)` 与 `wake_source()`，仅允许 App 入口任务调用。API 1.56 自动识别当前 IAP 是否发布了静默定时唤醒能力。
+
+- `standby_timer(delay_ms, flags)` 进入定时休眠，同时保留按键低电平与 VBUS 高电平唤醒。`delay_ms` 至少为 1000 ms。支持静默唤醒的 IAP 使用深睡，否则使用浅睡并在原 App 入口任务内返回，保留 RAM 和 ADC，恢复屏幕及传感器。App 在返回后应完整重绘画面，并可通过 `take_sleep_state()` 一次性读取休眠前保存的状态。
+  - `RUNTIME_STANDBY_SHOW_IAP_SPLASH`（0，默认）：定时唤醒时正常显示 IAP 启动画面与恢复窗口。
+  - `RUNTIME_STANDBY_SKIP_IAP_SPLASH`（1）：通过 RTC 通用一次性策略请求 IAP 在纯定时唤醒且无按键/VBUS/维护/重试阻塞且镜像校验通过时跳过 IAP 启动画面与恢复窗口，直接交接 Runtime。按键或 VBUS 唤醒、保护失败或重试耗尽仍走常规 IAP 路径。未发布能力的旧 IAP 使用浅睡，唤醒直接继续原任务，因此两个画面选项均不经过 IAP。
+  - `RUNTIME_STANDBY_NO_FADE`（2）：跳过 500 ms 背光渐暗，立即关闭背光。
+  - VBUS 在位时保持供电，等待按键唤醒、达到 `delay_ms` 或拔除 Type-C；拔线后按剩余时间（至少 1000 ms）进入所选择的休眠模式。浅睡成功或在 USB 下唤醒返回 0，STOP 返回 1，硬件/合约错误返回 -1，非法参数或非入口任务返回 -2。深睡前由 Runtime 确认健康计数，避免短周期定时唤醒累计触发 3 次重启保护。
+- `wake_source()` 返回本次启动的深睡唤醒来源位图：`RUNTIME_WAKE_NORMAL`（0）、`RUNTIME_WAKE_TIMER`（1）、`RUNTIME_WAKE_KEY`（2）、`RUNTIME_WAKE_VBUS`（4）。浅睡或 USB 等待结束后返回最近一次定时待机的唤醒来源。冷启动、手动重启 App 或无法确定来源时返回 0。

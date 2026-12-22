@@ -17,7 +17,7 @@ def emit(value): print(json.dumps(value, ensure_ascii=False), flush=True)
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('command', choices=['scan','capabilities','info','read','stream','waveform','backlight',
-        'live','settings','network','recorder','board','boot','app','iap','update','command','flash'])
+        'live','settings','network','recorder','board','boot','app','iap','update','command','flash','ha','connection','mqtt'])
     p.add_argument('action', nargs='?')
     p.add_argument('--transport', choices=['ble','wifi','usb'], required=True)
     p.add_argument('--device', default='', help='BLE name/address; ambiguous selection is rejected')
@@ -33,11 +33,18 @@ def parser():
     p.add_argument('--value', help='BLE diagnostic backlight: 0..1000, query, release')
     p.add_argument('--op', type=lambda value: int(value, 0))
     p.add_argument('--hex', default='', help='Binary command parameters as hexadecimal')
+    p.add_argument('--link', choices=['off','ble','mqtt'])
+    p.add_argument('--data-mode', choices=['compact','full'], default='compact')
+    p.add_argument('--broker')
+    p.add_argument('--broker-port', type=int, help='Default: 8883 for TLS, 1883 for TCP')
+    p.add_argument('--mqtt-transport', choices=['tls','tcp'], default='tls')
+    p.add_argument('--username', default='')
+    p.add_argument('--ca', type=Path)
     p.add_argument('--ssid')
     p.add_argument('--password-env', help='Read Wi-Fi password from this environment variable; otherwise prompt')
     p.add_argument('--batch', type=int, default=0)
     p.add_argument('--row', type=int, default=0)
-    p.add_argument('--interval-s', type=int, default=30)
+    p.add_argument('--interval-s', type=int, help='Recording or HA monitoring interval in seconds')
     p.add_argument('--flush-samples', type=int, default=8)
     return p
 
@@ -50,8 +57,9 @@ def ensure_supported(args):
     }
     if args.command not in supported[args.transport] | PUBLIC_COMMANDS:
         raise UnsupportedOperation(f'{args.command} is not supported over {args.transport}')
-    actions = {'settings':{'get','set','reset'},'network':{'status','scan','scan-results','connect','save','forget','restore'},
+    actions = {'connection':{'status','set'},'mqtt':{'status','configure','enable','disable','mode','reset','diagnostics'},'settings':{'get','set','reset'},'network':{'status','scan','scan-results','connect','save','forget','restore'},
                'recorder':{'status','read','configure','start'},'app':{'status','start','stop'},
+               'ha':{'status','configure','start','cancel','live-status','live-enable','live-disable'},
                'flash':{'read','start','stop','reset','configure'},'iap':{'enter','verify','start'},'update':{'runtime','app'}}
     if args.command in actions:
         if args.action not in actions[args.command]: raise ValueError(f'{args.command} action must be one of {sorted(actions[args.command])}')
@@ -81,7 +89,8 @@ def run_public(args, client, device):
 
 async def run_public_ble(args, client):
     updating = args.command == 'update'
-    workflow = upload_app(args.package) if updating else operation(args, client.device)
+    block_size=await client.update_block_size() if updating and hasattr(client,'update_block_size') else 236
+    workflow = upload_app(args.package,block_size) if updating else operation(args, client.device)
     try:
         request = next(workflow)
         while True:

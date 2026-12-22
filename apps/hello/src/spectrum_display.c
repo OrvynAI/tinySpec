@@ -781,7 +781,7 @@ static void draw_uv(const RuntimeApi *api,const RuntimeSensorReading *frame,int3
  }
  unsigned signal_pos=0;while(signal[signal_pos] && signal[signal_pos]==uv_previous_signal[signal_pos])signal_pos++;
  if(uv_previous_state<0 || signal[signal_pos]!=uv_previous_signal[signal_pos]) {
-  if(ui_center_field(api,142,133+UV_CONTENT_Y_OFFSET,signal,0x7bef,8,104))goto failed;
+  if(ui_center_field(api,142,130+UV_CONTENT_Y_OFFSET,signal,0x7bef,16,124))goto failed;
  }
  char peak[16]="--";
  if(state<5) {

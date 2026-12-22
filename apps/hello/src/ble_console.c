@@ -3,9 +3,11 @@
 #include "connection_ui.h"
 #include "status_bar.h"
 #include "ble_management.h"
+/* Management timing applies only while connected, telemetry only while advertising. */
 static uint32_t management_start_at;
 static int management_armed,management_start_pending;
-static int opened,visible,connected,drawn=-1;
+enum {BLE_CLOSED,BLE_OPEN,BLE_OPEN_LIVE};
+static int opened=BLE_CLOSED,visible,connected,drawn=-1;
 static union {RuntimeFlickerWaveform waveform;uint32_t query[RUNTIME_QUERY_MAX/4];} snapshot;
 static uint32_t query_size;
 static unsigned query_op,query_token;
@@ -25,21 +27,30 @@ static void draw_icon(const RuntimeApi *a)
  if(!a->display_draw || !(a->capabilities&RUNTIME_CAP_DISPLAY) || a->should_stop())return;
  status_bar_bluetooth(a,opened,connected);
 }
-static void draw(const RuntimeApi *a)
+enum {PAGE_UNAVAILABLE,PAGE_READY,PAGE_CONNECTED,PAGE_STARTING};
+static void draw_page(const RuntimeApi *a,int state)
 {
- int state=opened?(connected?2:1):0;
  if(!visible || drawn==state || a->should_stop() || !a->display_draw)return;
  drawn=state;
  if(a->display_fill)(void)a->display_fill(0);
  connection_tabs(a,1);
  connection_rect(a,12,51,296,92,0x0841);
- connection_rect(a,12,51,3,92,state==2?STATUS_LINKED:STATUS_READY);
+ connection_rect(a,12,51,3,92,state==PAGE_CONNECTED?STATUS_LINKED:STATUS_READY);
  connection_text(a,26,60,"tinySpec",2,0xffff);
- (void)status_icon_on(a,262,58,status_bluetooth_32,32,state==2?STATUS_LINKED:STATUS_READY,0x0841);
- connection_text(a,27,94,state==2?"CONNECTED":state==1?"READY TO CONNECT":"BLUETOOTH UNAVAILABLE",1,state==2?STATUS_LINKED:STATUS_READY);
- connection_text(a,27,115,state==2?"Live measurement link active":state==1?"Select tinySpec on your phone":"Switch tabs to retry",1,0xbdf7);
+ (void)status_icon_on(a,262,58,status_bluetooth_32,32,state==PAGE_CONNECTED?STATUS_LINKED:STATUS_READY,0x0841);
+ connection_text(a,27,94,state==PAGE_CONNECTED?"CONNECTED":state==PAGE_READY?"READY TO CONNECT":state==PAGE_STARTING?"STARTING BLUETOOTH":"BLUETOOTH UNAVAILABLE",1,state==PAGE_CONNECTED?STATUS_LINKED:STATUS_READY);
+ connection_text(a,27,115,state==PAGE_CONNECTED?"Live measurement link active":state==PAGE_READY?"Select tinySpec on your phone":state==PAGE_STARTING?"Switching from Wi-Fi":"Switch tabs to retry",1,0xbdf7);
  connection_text(a,27,130,"Bluetooth LE / wireless data",1,0x9cf3);
  connection_battery(a);draw_icon(a);
+}
+static void draw(const RuntimeApi *a)
+{
+ draw_page(a,opened?(connected?PAGE_CONNECTED:PAGE_READY):PAGE_UNAVAILABLE);
+}
+void ble_console_show_starting(const RuntimeApi *a)
+{
+ visible=1;
+ draw_page(a,PAGE_STARTING);
 }
 void ble_console_shutdown(const RuntimeApi *a)
 {
@@ -47,19 +58,68 @@ void ble_console_shutdown(const RuntimeApi *a)
  if(opened && command(a,W_BLE_CLOSE))return; /* Keep ownership on teardown failure. */
  management_armed=management_start_pending=0;opened=connected=0;drawn=-1;query_size=0;memset(&waveform,0,sizeof(waveform));
 }
-static int advertise(const RuntimeApi *a)
+static void append_bthome(const RuntimeApi *a,RuntimeBleRequest *r,uint32_t now)
+{
+ /* Service data for UUID FCD2, BTHome v2. Objects are ordered by ID. */
+ uint8_t data[]={4,0x16,0xd2,0xfc,0x40,0,0,0,0,0,0};
+ unsigned length=5;
+ RuntimePowerReading power={0};
+ if(a->power_read && !a->power_read(&power,sizeof(power)) &&
+    (power.flags&RUNTIME_POWER_BATTERY_VALID) && power.percentage<=100) {
+  data[length++]=0x01;
+  data[length++]=power.percentage;
+ }
+ RuntimeSensorReading frame={0};
+ uint32_t milli_lux=UINT32_MAX;
+ if(a->sensor_cached && !a->sensor_cached(RUNTIME_SENSOR_COLOR,&frame,sizeof(frame)) &&
+    frame.count>=13 && frame.values[12] && !(frame.flags&RUNTIME_SENSOR_SATURATED) &&
+    (uint32_t)(now-frame.timestamp_ms)<=15000U)milli_lux=frame.values[11];
+ if(milli_lux!=UINT32_MAX && milli_lux/10U<=0xffffffU) {
+  uint32_t centi_lux=milli_lux/10U;
+  data[length++]=0x05;
+  data[length++]=centi_lux;
+  data[length++]=centi_lux>>8;
+  data[length++]=centi_lux>>16;
+ }
+ if(length==5)return;
+ data[0]=length-1;
+ memcpy(r->data+r->length,data,length);
+ r->length+=length;
+}
+static int live_enabled(const RuntimeApi *a)
+{
+ /* Only used while disconnected, when the command snapshot is free. */
+ uint32_t written=0;
+ return a->query_read && !a->query_read(RUNTIME_COMMAND_HA_LIVE,NULL,0,snapshot.query,
+                                      sizeof(snapshot.query),&written) &&
+        written==1 && *(const uint8_t *)snapshot.query==1;
+}
+static int advertise(const RuntimeApi *a,int active,int live)
 {
  RuntimeBleRequest r={.op=W_BLE_ADV_DATA,.length=13,
   .data={2,1,6,9,9,'t','i','n','y','S','p','e','c'}};
+ if(live && a->millis)append_bthome(a,&r,a->millis());
+ if(active) {
+  int error=command(a,W_BLE_ADV_STOP);
+  if(error)return error;
+ }
  RuntimeBleResponse s;
- int e=control(a,&r,&s);return e?e:command(a,W_BLE_ADV_START);
+ int e=control(a,&r,&s);
+ if(e)return e;
+ e=command(a,W_BLE_ADV_START);
+ if(!e)opened=live?BLE_OPEN_LIVE:BLE_OPEN;
+ return e;
 }
 void ble_console_enter(const RuntimeApi *a)
 {
  visible=1;drawn=-1;
  if(!opened && a->ble_control && (a->capabilities&RUNTIME_CAP_BLE)) {
   RuntimeBleRequest r={.op=W_BLE_OPEN,.value=W_BLE_IO_NONE,.name="tinySpec"};RuntimeBleResponse s;
-  if(!control(a,&r,&s)) {opened=1;if(advertise(a))ble_console_shutdown(a);}
+  if(!control(a,&r,&s)) {
+   opened=BLE_OPEN;
+   management_start_at=a->millis?a->millis()-5000U:0;
+   if(advertise(a,0,live_enabled(a)))ble_console_shutdown(a);
+  }
  }
  draw(a);
 }
@@ -180,8 +240,15 @@ void ble_console_poll(const RuntimeApi *a)
   if(s.event==W_BLE_EV_SERVER_WRITE && connected)reply(a,&s);
  }
  if(visible && !connected) {
+  int refresh=a->millis && (uint32_t)(now-management_start_at)>=5000U;
+  if(refresh)management_start_at=now;
   RuntimeBleRequest r={.op=W_BLE_STATUS};RuntimeBleResponse s;
-  if(!control(a,&r,&s) && !s.advertising)(void)advertise(a);
+  if(!control(a,&r,&s) && !s.connected && (!s.advertising || refresh)) {
+   int live=live_enabled(a);
+   if(refresh && live && a->version>=0x1002c && a->size>=offsetof(RuntimeApi,sensor_demand)+sizeof(a->sensor_demand) &&
+      a->sensor_demand)a->sensor_demand(SENSOR_NEED_SPECTRUM,1);
+   if(!s.advertising || live || opened==BLE_OPEN_LIVE)(void)advertise(a,s.advertising,live);
+  }
  }
  draw(a);
 }

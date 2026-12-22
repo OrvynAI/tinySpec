@@ -14,7 +14,7 @@
  * Log borrows bytes only for the call; USB delivery is best-effort and
  * a full Runtime queue drops logs without blocking the App. Apps must release all resources before return. */
 #include "runtime_ir.h"
-#define RUNTIME_API_VERSION 0x00010036U
+#define RUNTIME_API_VERSION 0x00010038U
 #define RUNTIME_CAP_DISPLAY 1U
 #define RUNTIME_CAP_BOARD 2U
 #define RUNTIME_CAP_SPECTRAL 4U
@@ -77,8 +77,9 @@ typedef struct {
  /* API 1.12: linear PWM brightness, 0..1000 permille (0=off).
   * Bounded, no fade/wait. DISPLAY_* result; cancelled standby restores it. */
  int32_t (*display_set_backlight)(uint32_t permille);
- /* API 1.16: one byte of App state across deep sleep. Read once on
-  * startup (zero if unavailable), then save whenever the state changes. */
+ /* API 1.16: one byte of App state across deep sleep (or timed light sleep
+  * in API 1.56). Read once after wake (zero if unavailable), then save
+  * whenever the state changes. */
  uint8_t (*take_sleep_state)(void);
  void (*save_sleep_state)(uint8_t state);
  /* API 1.17: copy the latest complete flicker window without I2C. */
@@ -139,7 +140,28 @@ typedef struct {
  int32_t (*ir_preference)(int32_t value);
  /* API 1.51: publish page status for host inspection. Page selection uses take_remote_key. */
  void (*publish_app_page)(uint32_t page,uint32_t available);
+ /* API 1.55 (updated in 1.56): timed sleep (delay_ms >= 1000) with key/VBUS/timer wakeups.
+  * flags bit 0 (RUNTIME_STANDBY_SKIP_IAP_SPLASH) asks IAP to skip its boot
+  * screen and recovery window on a pure timer wake; 0 shows the IAP boot screen.
+  * Bit 1 (RUNTIME_STANDBY_NO_FADE) turns backlight off immediately.
+  * While VBUS is present, waits until key press, delay_ms elapsed, or unplug.
+  * IAP without a silent-timer capability uses light sleep and resumes this App
+  * task, regardless of splash flags. Redraw the display on successful return.
+  * App task only. Returns 0 on light sleep or USB wake, 1 for STOP, -1 on error, -2 on invalid args. */
+ int32_t (*standby_timer)(uint32_t delay_ms,uint32_t flags);
+ /* API 1.55 (updated in 1.56): RUNTIME_WAKE_* bitmask for the deep-sleep boot
+  * or most recent successful light-sleep/USB wait wake, or
+  * RUNTIME_WAKE_NORMAL (0) if unknown. */
+ uint32_t (*wake_source)(void);
 } RuntimeApi;
+
+#define RUNTIME_STANDBY_SHOW_IAP_SPLASH 0U
+#define RUNTIME_STANDBY_SKIP_IAP_SPLASH 1U
+#define RUNTIME_STANDBY_NO_FADE 2U
+#define RUNTIME_WAKE_NORMAL 0U
+#define RUNTIME_WAKE_TIMER 1U
+#define RUNTIME_WAKE_KEY 2U
+#define RUNTIME_WAKE_VBUS 4U
 
 #define RUNTIME_QUERY_FIXED_GAIN 0x52U
 #define RUNTIME_QUERY_FIXED_EXPOSURE 0x54U
@@ -157,6 +179,9 @@ typedef struct {
 #define RUNTIME_REMOTE_PAGE_COMMAND 0x68U
 #define RUNTIME_REMOTE_PAGE_BASE 0x100U
 #define RUNTIME_REMOTE_PAGE_COUNT 13U
+#define RUNTIME_REMOTE_PAGE_RELEASE 0xfdU
+#define RUNTIME_REMOTE_PAGE_STANDBY 0xfeU
+#define RUNTIME_REMOTE_REVOKE_BIT (1U<<15)
 #define SENSOR_NEED_SPECTRUM 1U
 #define SENSOR_NEED_UV 2U
 #define SENSOR_NEED_ALS 4U
@@ -191,9 +216,15 @@ static inline uint32_t sensor_need_kind(uint32_t kind)
 #define RUNTIME_COMMAND_FACTORY_CALIBRATION 0x8bU
 #define RUNTIME_COMMAND_RTC 0x8cU
 #define RUNTIME_COMMAND_PAGE_ORDER 0x8dU
+#define RUNTIME_COMMAND_HA_MONITOR 0x8eU
+#define RUNTIME_COMMAND_HA_LIVE 0x8fU
+#define RUNTIME_COMMAND_HA_MQTT 0x90U
+#define RUNTIME_COMMAND_CONNECTION_STATUS 0x91U
 #define RUNTIME_REMOTE_RECORDER_START 4U
 #define RUNTIME_REMOTE_STA_CONNECT 5U
 #define RUNTIME_REMOTE_PLANT_RECORDER_START 6U
+#define RUNTIME_REMOTE_STANDBY 7U
+#define RUNTIME_REMOTE_RELEASE 8U
 
 /* Boot capability only. No I2C, and independent of transient sample errors. */
 static inline int runtime_has_uv(const RuntimeApi *api)

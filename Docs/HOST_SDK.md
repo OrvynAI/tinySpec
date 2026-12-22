@@ -24,6 +24,7 @@ Runtime API 1.49 及 hello v126 支持三端公共命令。USB、Wi-Fi（设备�
 | 持久设置 | `settings get/set/reset` |
 | 配网 | `network status/scan/scan-results/save/connect/restore/forget` |
 | 自主记录 | `recorder status/configure/read/start` |
+| HA 监测与实时广播 | `ha status/configure/start/cancel`、`ha live-status/live-enable/live-disable` |
 | App 安装 | `update app --package hello.xapp` |
 | 原始公共操作 | `command --op 0x66`，可选 `--hex` 指定二进制参数 |
 
@@ -41,6 +42,37 @@ tinyspec update app --transport wifi --host 192.168.4.1 --package hello.xapp
 `changes.json` 例如 `{"manual_permille":500,"backlight_auto":0}`。客户端先读取设置，再把合并后的完整记录交给 Runtime 校验和保存。记录下载用 `next_batch`、`next_row` 和 `done` 翻页，配置间隔为 5–86400 秒、每批 1–8 条。自主记录启动要求电池供电并拔除 Type-C，随后关闭无线。
 
 Python 端 `UsbClient.command(op, payload)`、`WifiClient.command(op, payload)` 和异步 `BleClient.command(op, payload)` 使用相同参数和返回数据。状态码和参数定义见 [Runtime SDK API](SDK_API.md)。
+
+## 统一连接配置（Runtime r83 起）
+
+设备保持原有界面；配置功能通过公共指令提供，供后续桌面端复用。USB、Wi-Fi HTTP 和 BLE GATT 使用相同字段和工作流：
+
+```sh
+python3 tools/control.py connection status --transport usb --port /dev/cu.usbmodemXXXX
+python3 tools/control.py connection status --transport wifi --host DEVICE_IP
+python3 tools/control.py connection status --transport ble --device DEVICE_ADDRESS
+python3 tools/control.py connection set --transport usb --port /dev/cu.usbmodemXXXX --link mqtt --data-mode compact
+```
+
+`connection status` 返回 MQTT 配置/连接状态、Wi-Fi IP/RSSI、BLE ready/advertising/connected 与 BTHome 开关。广播就绪不等于 HA 已接收，Wi-Fi 联网也不等于 MQTT 已连接。响应不含密码、用户名或 CA 内容。
+
+`connection set --link off|ble|mqtt --data-mode compact|full` 复用原有配置命令，关闭发布后设置数据模式与 BTHome 开关，最后请求切换到已有连接/测量页。成功回执为 accepted，代表指令已接受，需随后查询实际状态确认连接成功。改变链路可能断开当前会话：收到最后回执后关闭客户端，再按目标链路重新连接。BLE 会话在收到回执之前不会被主动切断；离开页面后待客户端断开，后台释放 BLE。配置写入失败不自动重放，应先回读当前状态。
+
+Wi-Fi 名称与密码沿用 `network save/connect`。MQTT Broker、传输方式和可选 TLS CA 也有统一配置入口（TCP 需 Runtime r93+）：
+
+```sh
+python3 tools/control.py mqtt configure --transport usb --port /dev/cu.usbmodemXXXX \
+  --broker BROKER_IP --broker-port 8883 --username USER \
+  --password-env TINYSPEC_MQTT_PASSWORD --ca broker-ca.pem --interval-s 10 --data-mode compact
+python3 tools/control.py mqtt enable --transport usb --port /dev/cu.usbmodemXXXX
+python3 tools/control.py mqtt status --transport wifi --host DEVICE_IP
+```
+
+`mqtt` 支持 status/configure/enable/disable/mode/reset/diagnostics。configure 默认 compact，完成后保持关闭，显式 enable 再连接；mode 需先 disable。默认使用 TLS 8883，CA 和主机名验证始终开启；显式 `--mqtt-transport tcp` 改用普通 TCP 1883，不要求 `--ca`。端口可用 `--broker-port` 自定义，传输方式不按端口猜测。旧固件仍可配置 TLS，TCP 会在写入前提示升级。原生 BLE compact 使用 BTHome 照度、电量；BLE full 为现有主动 GATT。MQTT full 保留 401 点光谱与 Ri。
+
+普通局域网示例：`python tools/control.py mqtt configure --transport usb --port PORT --broker BROKER_IP --mqtt-transport tcp --username USER`。Python 工作流使用 `mqtt_requests("configure", broker="broker.local", tls=False)` 时端口默认 1883。
+
+Python 桌面端可直接导入 `connection_requests`、`mqtt_requests` 和 `connection_decode`。它们不依赖串口、HTTP 或蓝牙实现；逐个发送生成的 `(opcode, payload)`，将响应交回生成器即可。同步客户端调用 `client.command(*request)`，BLE 客户端调用 `await client.command(*request)`。现有 HA 项目配置工具也复用这些工作流。
 
 ## USB更新和恢复
 

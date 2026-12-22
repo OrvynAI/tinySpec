@@ -720,3 +720,11 @@ int wifi_setup_is_active(const RuntimeApi *a)
  /* Outside setup, keep polling until the radio has actually been closed. */
  return opened && (!visible || web_qr || recent_web_activity(a->millis()));
 }
+int wifi_setup_has_client(const RuntimeApi *a)
+{
+ return opened && web_active && (uint32_t)(a->millis()-last_web)<6000U;
+}
+void wifi_setup_clear_client(void)
+{
+ web_active=0;
+}

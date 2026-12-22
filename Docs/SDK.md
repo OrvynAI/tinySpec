@@ -10,11 +10,11 @@ make check
 make sdk-export SDK_OUTPUT=/absolute/path/to/new/tinyspec-sdk
 ```
 
-`sdk-export` 先构建 Runtime 和完整 hello，再从匹配 ELF 提取 App RAM 地址与架构参数，检查代码/常量窗口和包身份，导出 `sdk.json`。地址及限制仍以 `targets/esp32c3/profile.json` 为源；不手填 RAM 地址，不修改 build 下生成文件。
+`sdk-export` 分别构建 legacy 和 ble-v2 的 Runtime 与完整 hello，再从各自匹配 ELF 提取 App RAM 地址与架构参数，检查代码/常量窗口和包身份，导出双布局 `sdk.json`（format_version=2）。无论完整工程当前 LAYOUT 参数为何，SDK 都导出两套布局；任一布局失败不产生发行目录。地址及限制仍以 `targets/esp32c3/profile.json` 为源；不手填 RAM 地址，不修改 build 下生成文件。
 
 导出目录必须不存在，失败不会留下半成品发行目录。使用明确允许清单，包含公开头文件、共享工具、完整 App 的 C/头文件/Web 源码和资源、最小示例、匹配固件与许可证。排除 Runtime/IAP 源码、Runtime ELF、数据库、逐台标定记录、USB备份、local.mk、私有配置和工作输出。App 的旧矩阵预览表在导出时放入 App include，并改成本地引用。
 
-发行目录包含 `SHA256SUMS.json`（完整文件清单）、`firmware/runtime-build.json`（内部构建身份）、`firmware/app-package.json`、Runtime 二进制及预编译完整 hello。所有文件均以生成时的实际内容冻结；发布前在干净目录构建 hello 和 minimal。源码工作区和设备已安装版本须分别记录。
+发行目录包含 `SHA256SUMS.json`（完整文件清单），以及 `firmware/legacy/`、`firmware/ble-v2/` 各自的 `runtime-build.json`（内部构建身份）、`app-package.json`、Runtime 二进制及预编译完整 hello。两套布局共用完整 App 源码，分别冻结 profile、RAM、架构和 Runtime 哈希。所有文件均以生成时的实际内容冻结；发布前在干净目录构建 hello 和 minimal。源码工作区和设备已安装版本须分别记录。
 
 ## 独立开发
 
@@ -29,15 +29,15 @@ make app-status PORT=/dev/cu.usbmodemXXXX
 make monitor PORT=/dev/cu.usbmodemXXXX
 ```
 
-也可安装预编译官方包：`make app-install PACKAGE=firmware/hello.xapp PORT=...`。安装前校验本地布局，写入前再以设备真实 API、RAM 地址、capabilities 检查；旧 App 必须协作停止才会覆盖。
+也可安装预编译官方包：`make app-install PACKAGE=official PORT=...`。安装前校验本地布局，写入前再以设备真实 API、RAM 地址、capabilities 检查；旧 App 必须协作停止才会覆盖。
 
 自建 App 放在 `apps/<name>/src/` 和 `include/`，入口为 `src/main.c` 的 `int app_main(const RuntimeApi *api)`。从 minimal 复制 manifest 和 app.ld，为 App 分配独立非零 app_id，再运行 `make app-build APP=<name>`；工具链由根 Makefile 共享。C 代码使用 freestanding 环境，只有共享 memory.c 的 memcpy/memset/memmove/memcmp，不能默认使用完整 libc、浮点数学库、ESP-IDF 或 FreeRTOS 符号。
 
-`manifest.json` 指定 app_version、min_runtime_api、required_capabilities、stack_size 和 auto_start。输出为 `build/apps/<name>/<name>.xapp` 及哈希元数据。当前 XAN3 不内嵌完整 profile，分发时应一并提供对应 SDK/profile 元数据，不跨产品混装。
+`manifest.json` 指定 app_version、min_runtime_api、required_capabilities、stack_size 和 auto_start。默认构建两套布局，输出为 `build/layouts/<layout>/apps/<name>/<name>.xapp` 及哈希元数据；`LAYOUT=legacy` / `LAYOUT=ble-v2` 可只构建指定布局。安装默认自动识别设备布局，显式布局或自定义包与设备不匹配时在写入前拒绝；不执行重分区或 IAP 更新。当前 XAN3 不内嵌完整 profile，分发时应一并提供对应 SDK/profile 元数据，不跨产品混装。
 
 ## 兼容性与发布门槛
 
-SDK 与一份确切 Runtime 二进制匹配，API版本、profile、RAM、映射窗口不能靠开发者手改规避校验。新 App 使用新 API 时提高 min_runtime_api。可选接口调用前检查 version、size 和函数指针；capabilities 仅表示设备功能，不能用作访问权限。
+SDK 内每套布局与其各自一份确切 Runtime 二进制匹配，API版本、profile、RAM、映射窗口不能靠开发者手改规避校验。新 App 使用新 API 时提高 min_runtime_api。可选接口调用前检查 version、size 和函数指针；capabilities 仅表示设备功能，不能用作访问权限。
 
 API函数表以追加为原则；既有字段的偏移和含义不得静默变化。改变固定尺寸请求/响应结构、RAM布局或ABI时更新 profile_id，重建 Runtime/App。不同 profile 是否可继续运行旧 App 要单独验证，不因相同 API 主版本便承诺二进制兼容。仅启动/RTC 契约或 Flash 分区及写入边界改变时更新 boot_profile_id 并更新 IAP；Runtime API 升级不得要求更新 IAP。
 

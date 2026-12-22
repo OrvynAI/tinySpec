@@ -1,6 +1,6 @@
 {
   "app_id": "0x1001",
-  "app_version": 150,
+  "app_version": 162,
   "min_runtime_api": "0x00010036",
   "required_capabilities": [
     "wifi",

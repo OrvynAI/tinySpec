@@ -228,6 +228,12 @@ class Client:
         identity=self.request(2,timeout=remaining())
         if len(identity)!=44: raise ValueError('Missing versioned chip/profile identity')
         fields=struct.unpack('<11I',identity)
+        if getattr(self.a,'layout',None)=='auto':
+            from profile import available_profiles,matches_device,select_layout
+            candidates=list(available_profiles(self.a).values())
+            candidates=[p for p in candidates if matches_device(p,info,fields)]
+            if len(candidates)!=1: raise ValueError('Unknown or inconsistent device Flash layout')
+            select_layout(self.a,candidates[0])
         p=self.a.p
         # v1 used one profile/API for both firmware roles. Only explicitly
         # audited legacy profiles share this boot/Flash contract. v2 names
@@ -577,23 +583,53 @@ def erase_foreign_factory_flash(esp, profile):
             raise ValueError(f'Existing tinySpec firmware detected: {project.decode()} at {offset:#x}. '
                              'Use FACTORY_RESUME=1 for a '
                              'compatible installed IAP, or runtime-install and app-install to upgrade.')
-    print('No tinySpec IAP signature found; erasing all Flash before factory installation.',
+    print('No tinySpec IAP signature found; erasing Flash except factory calibration.',
           flush=True)
-    if esp.IS_STUB is False:
-        # ROM supports sector-range erase, but the chip-erase command requires a stub.
-        esptool.erase_region(esp, 0, flash_size)
+    cal_start = profile['calibration_address']
+    cal_end = cal_start + profile['calibration_size']
+    for start, end in ((0, cal_start), (cal_end, flash_size)):
+        esptool.erase_region(esp, start, end - start)
+        erased = hashlib.md5(b'\xff' * (end - start), usedforsecurity=False).hexdigest()
+        if esp.flash_md5sum(start, end - start) != erased:
+            raise ValueError('Factory Flash erase verification failed; IAP was not written')
+
+
+def auto_select_rom_layout(c,esp,*,allow_blank=False,allow_foreign=False):
+    if getattr(c.a,'layout',None)!='auto':return
+    from profile import available_profiles,select_layout
+    from iap_recovery import detect_flash_layout
+    profile=detect_flash_layout(esp,available_profiles(c.a),allow_blank=allow_blank,allow_foreign=allow_foreign)
+    if profile is not None:
+        select_layout(c.a,profile)
+        print('ROM detected layout: '+profile['layout'],flush=True)
     else:
-        esptool.erase_flash(esp)
-    erased = hashlib.md5(b'\xff' * flash_size, usedforsecurity=False).hexdigest()
-    if esp.flash_md5sum(0, flash_size) != erased:
-        raise ValueError('Full Flash erase verification failed; IAP was not written')
+        print('No installed IAP to identify; using configured target layout: '+c.a.p.get('layout','legacy'),flush=True)
 
 
-def flash_iap(c, *, require_blank, initialize_nvs, erase_foreign=False):
+def reset_factory_nvs(c):
+    """Identify before calculating erase ranges; never use another layout's NVS."""
     import esptool
-    from esptool.util import FatalError
+    from iap_recovery import check_unprotected_flash_range,verify_flash_layout
+    c.close_serial()
+    with connect_iap_stub(c,require_blank=False) as esp:
+        esptool.attach_flash(esp)
+        if esp.IS_STUB is False:esp.flash_set_parameters(c.a.p['flash_size'])
+        auto_select_rom_layout(c,esp)
+        p=c.a.p;start,end=p['nvs_address'],p['otadata_address']
+        cal_start=p['calibration_address'];cal_end=cal_start+p['calibration_size']
+        if (start%4096 or end%4096 or not 0<=start<end<=p['runtime_address'] or start<cal_end and end>cal_start):
+            raise ValueError('Unsafe factory NVS erase range')
+        verify_flash_layout(esp,p)
+        check_unprotected_flash_range(esp,p['flash_size'],start,end,p['flash_protected_end'])
+        print(f'Resetting factory user configuration [{start:#x}, {end:#x}); preserving calibration.',flush=True)
+        esptool.erase_region(esp,start,end-start)
+        erased=hashlib.md5(b'\xff'*(end-start),usedforsecurity=False).hexdigest()
+        if esp.flash_md5sum(start,end-start)!=erased:
+            raise ValueError('Factory NVS erase verification failed; installation stopped')
+        esptool.reset_chip(esp,'watchdog-reset')
 
-    a = c.a
+
+def iap_flash_plan(a,initialize_nvs,announce=False):
     directory = a.base / 'iap'
     manifest = json.loads((directory / 'flasher_args.json').read_text())
     segments = []
@@ -602,7 +638,9 @@ def flash_iap(c, *, require_blank, initialize_nvs, erase_foreign=False):
     nvs_end = a.p['otadata_address']
     for offset, filename in manifest['flash_files'].items():
         address = int(offset, 0)
-        data = (directory / filename).read_bytes()
+        source=(directory/filename).resolve()
+        if not source.is_relative_to(a.base.resolve()):raise ValueError('IAP manifest path escapes build directory')
+        data=source.read_bytes()
         end = address + len(data)
         if not data or address < 0 or end > a.p['runtime_address']:
             raise ValueError(f'Factory flash segment outside IAP area: {offset} {filename}')
@@ -611,50 +649,106 @@ def flash_iap(c, *, require_blank, initialize_nvs, erase_foreign=False):
         cal_end=cal_start+a.p['calibration_size']
         if address < cal_end and sector_end > cal_start:
             raise ValueError(f'IAP flash segment overlaps factory calibration: {offset} {filename}')
+        windows={0:0x8000,0x8000:0x9000,0x10000:0x10000+a.p['iap_partition_size'],
+                 nvs_start:nvs_end,a.p['otadata_address']:a.p['otadata_address']+0x2000,
+                 a.p['phy_init_address']:a.p['phy_init_address']+0x1000}
+        if address not in windows or sector_end>windows[address]:
+            raise ValueError(f'IAP flash segment exceeds its selected partition: {offset} {filename}')
         if not initialize_nvs and address < nvs_end and sector_end > nvs_start:
             if address != nvs_start or sector_end > nvs_end:
                 raise ValueError(f'IAP flash segment overlaps NVS: {offset} {filename}')
-            print(f'Preserving NVS [{nvs_start:#x}, {nvs_end:#x})', flush=True)
+            if announce:print(f'Preserving NVS [{nvs_start:#x}, {nvs_end:#x})', flush=True)
             continue
-        print(f'IAP flash [{address:#x}, {end:#x}): {filename}', flush=True)
+        if announce:print(f'IAP flash [{address:#x}, {end:#x}): {filename}', flush=True)
         segments.append((address, data))
         factory_end = max(factory_end, sector_end)
     if not segments:
         raise ValueError('Factory flash manifest is empty')
 
+    return dict(manifest=manifest,segments=segments,factory_end=factory_end,cal_start=cal_start,cal_end=cal_end)
+
+
+def backup_iap_flash(c,esp):
+    """Persist a verified full-device recovery image before any protection write."""
+    from profile import ROOT
+    size=c.a.p['flash_size']
+    if size!=0x400000 or esp.flash_id() not in (0x164020,0x164046):
+        raise ValueError('Unaudited Flash for IAP backup; no writes performed')
+    mac=esp.read_mac()
+    if isinstance(mac,(tuple,list)) and len(mac)==6 and all(type(v) is int and 0<=v<=255 for v in mac):
+        mac=bytes(mac)
+    if not isinstance(mac,(bytes,bytearray)) or len(mac)!=6:raise ValueError('Missing ROM identity for IAP backup')
+    status=esp.read_status(3)
+    print('Backing up and verifying all 4 MiB before IAP maintenance...',flush=True)
+    data=esp.read_flash(0,size)
+    if not isinstance(data,(bytes,bytearray)) or len(data)!=size:
+        raise ValueError('Incomplete IAP backup; stopped before unlock')
+    if hashlib.md5(data,usedforsecurity=False).hexdigest()!=esp.flash_md5sum(0,size):
+        raise ValueError('IAP backup device checksum mismatch; stopped before unlock')
+    if esp.read_status(3)!=status:raise ValueError('Flash status changed during backup; stopped before unlock')
+    parent=ROOT/'build'/c.a.p['target']/c.a.p['board']/'iap-backups'/bytes(mac).hex().upper()
+    parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+    directory=Path(tempfile.mkdtemp(prefix=str(time.time_ns())+'-',dir=parent))
+    checksum=hashlib.sha256(data).hexdigest()
+    def private_write(name,payload):
+        with os.fdopen(os.open(directory/name,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as handle:
+            handle.write(payload);handle.flush();os.fsync(handle.fileno())
+    private_write('flash.bin',data)
+    if hashlib.sha256((directory/'flash.bin').read_bytes()).hexdigest()!=checksum:
+        raise ValueError('IAP backup disk checksum mismatch; stopped before unlock')
+    metadata={'device_id':bytes(mac).hex().upper(),'layout':c.a.p.get('layout','legacy'),
+              'flash_size':size,'status':status,'sha256':checksum}
+    private_write('backup.json',(json.dumps(metadata,indent=2)+'\n').encode())
+    print('Verified IAP backup: '+str(directory),flush=True)
+    return directory
+
+
+def flash_iap(c, *, require_blank, initialize_nvs, erase_foreign=False):
+    import esptool
+    from esptool.util import FatalError
+    a=c.a
+    # Validate every selectable manifest before opening ROM or unlocking Flash.
+    if getattr(a,'layout',None)=='auto':
+        from copy import copy
+        from profile import available_profiles,select_layout
+        for profile in available_profiles(a).values():
+            candidate=copy(a);select_layout(candidate,profile);iap_flash_plan(candidate,initialize_nvs)
+    else:iap_flash_plan(a,initialize_nvs)
+    if getattr(c,'serial',None) is not None:c.close_serial()
     try:
-        with connect_iap_stub(c, require_blank=require_blank) as esp:
-            if int(a.baud) != esp.ESP_ROM_BAUD:
-                esp.change_baud(int(a.baud))
-            esptool.attach_flash(esp)
-            flash_size = a.p['flash_size']
-            if esp.flash_id() >> 16 != flash_size.bit_length() - 1:
-                esptool.reset_chip(esp, 'watchdog-reset')
+        with connect_iap_stub(c,require_blank=require_blank) as esp:
+            if int(a.baud)!=esp.ESP_ROM_BAUD:esp.change_baud(int(a.baud))
+            esptool.attach_flash(esp);flash_size=a.p['flash_size']
+            if esp.flash_id()>>16!=flash_size.bit_length()-1:
+                esptool.reset_chip(esp,'watchdog-reset')
                 raise ValueError('Detected Flash capacity does not match the factory profile')
-            # ROM defaults to 2 MiB until SPI_SET_PARAMS; configure the verified
-            # capacity before the first MD5/read, including the factory tail.
-            if esp.IS_STUB is False:
-                esp.flash_set_parameters(flash_size)
+            if esp.IS_STUB is False:esp.flash_set_parameters(flash_size)
+            auto_select_rom_layout(c,esp,allow_blank=True,allow_foreign=require_blank)
+            plan=iap_flash_plan(a,initialize_nvs,announce=True)
+            from iap_recovery import verify_flash_layout
+            verify_flash_layout(esp,a.p,allow_blank=True,allow_foreign=require_blank)
             if require_blank:
-                runtime_start = a.p['runtime_address']
-                # The gap before Runtime is outside the installation's writes.
-                for start, end in ((0, factory_end), (runtime_start, flash_size)):
-                    print(f'Checking for erased Flash [{start:#x}, {end:#x})...', flush=True)
-                    length = end - start
-                    erased = hashlib.md5(b'\xff' * length, usedforsecurity=False).hexdigest()
-                    if esp.flash_md5sum(start, length) != erased:
+                cal_start=plan['cal_start'];cal_end=plan['cal_end'];factory_end=plan['factory_end']
+                runtime_start=a.p['runtime_address']
+                ranges=[(0,min(factory_end,cal_start))]
+                if factory_end>cal_end:ranges.append((cal_end,factory_end))
+                ranges.append((runtime_start,flash_size))
+                for start,end in ranges:
+                    print(f'Checking for erased Flash [{start:#x}, {end:#x})...',flush=True)
+                    erased=hashlib.md5(b'\xff'*(end-start),usedforsecurity=False).hexdigest()
+                    if esp.flash_md5sum(start,end-start)!=erased:
                         if erase_foreign:
-                            erase_foreign_factory_flash(esp, a.p)
-                            break
-                        esptool.reset_chip(esp, 'watchdog-reset')
+                            erase_foreign_factory_flash(esp,a.p);break
+                        esptool.reset_chip(esp,'watchdog-reset')
                         raise ValueError(f'Factory Flash range [{start:#x}, {end:#x}) is not blank. '
                                          'For an IAP-only board use FACTORY_RESUME=1. '
                                          'For an installed board use runtime-install and app-install.')
             else:
                 from iap_recovery import prepare_iap_flash
-                prepare_iap_flash(esp, flash_size)
-            esptool.write_flash(esp, segments, **manifest['flash_settings'])
-            esptool.reset_chip(esp, 'watchdog-reset')
+                backup_iap_flash(c,esp)
+                prepare_iap_flash(esp,flash_size)
+            esptool.write_flash(esp,plan['segments'],**plan['manifest']['flash_settings'])
+            esptool.reset_chip(esp,'watchdog-reset')
     except FatalError as error:
         raise ValueError(f'IAP ROM stage failed: {error}') from error
 
@@ -663,21 +757,16 @@ def flash_blank_iap(c, *, erase_foreign=False):
     flash_iap(c, require_blank=True, initialize_nvs=True, erase_foreign=erase_foreign)
 
 
-def factory_install(c, *, erase_foreign=False, update_only=False, reflash=False):
-    from project import app_directory, ram_base
-    from factory_checks import check_board, check_radios, report, report_uv_sensor, summarize
-
-    a = c.a
-    if not c.native_usb or not c.serial_id:
-        raise ValueError('Factory install requires the ESP32-C3 native USB Serial/JTAG port')
-    app_directory(a)
+def factory_payload(a):
+    from project import ram_base
     runtime = (a.base / 'runtime/tinyspec_runtime.bin').read_bytes()
     validate_runtime(runtime, a.p)
     directory = a.base / 'apps' / a.app
     app = (directory / (a.app + '.xapp')).read_bytes()
     package = json.loads((directory / 'package.json').read_text())
     ram = ram_base(a)
-    if (package.get('runtime_sha256') != hashlib.sha256(runtime).hexdigest() or
+    if (package.get('profile')!=a.p['profile_id'] or package.get('ram_base')!=ram or
+            package.get('runtime_sha256') != hashlib.sha256(runtime).hexdigest() or
             package.get('sha256') != hashlib.sha256(app).hexdigest() or
             len(app) < HEADER.size):
         raise ValueError('App package does not match the built Runtime or package metadata')
@@ -685,15 +774,43 @@ def factory_install(c, *, erase_foreign=False, update_only=False, reflash=False)
     if not header_valid(header, a.p, ram) or header[6] != len(app):
         raise ValueError('Invalid App package for the factory Runtime')
 
-    resume = update_only or a.factory_resume == '1'
+    return runtime,app,ram
+
+
+def factory_install(c, *, erase_foreign=False, update_only=False, reflash=False):
+    from project import app_directory
+    from factory_checks import check_board, check_radios, report, report_uv_sensor, summarize
+
+    a = c.a
+    if not c.native_usb or not c.serial_id:
+        raise ValueError('Factory install requires the ESP32-C3 native USB Serial/JTAG port')
+    app_directory(a)
+    resume=update_only or a.factory_resume=='1'
+    if getattr(a,'layout',None)=='auto':
+        from copy import copy
+        from profile import available_profiles,select_layout
+        payloads={}
+        for profile in available_profiles(a).values():
+            candidate=copy(a);select_layout(candidate,profile)
+            payloads[profile['layout']]=factory_payload(candidate)
+        if resume and not reflash:
+            identity=c.wait_mode(None) # Select frozen/matching artifacts BEFORE NVS reset.
+            product=c.verify_product(identity)
+            if not product or product['device_id']!=c.serial_id.replace(':','').upper():
+                raise ValueError('Product identity does not match the selected USB device')
+            c.enter() # Cooperatively stop the App before entering ROM to reset NVS.
+    else:
+        payloads={a.p.get('layout','legacy'):factory_payload(a)}
     if reflash:
         print('Factory stage 1/3: entering ROM and reflashing IAP', flush=True)
-        flash_iap(c, require_blank=False, initialize_nvs=False)
+        flash_iap(c, require_blank=False, initialize_nvs=True)
     elif resume:
-        print('Factory stage 1/3: checking installed IAP', flush=True)
+        print('Factory stage 1/3: resetting user configuration; preserving installed IAP', flush=True)
+        reset_factory_nvs(c)
     else:
         print('Factory stage 1/3: entering ROM and flashing IAP', flush=True)
         flash_blank_iap(c, erase_foreign=erase_foreign)
+    runtime,app,ram=payloads[a.p.get('layout','legacy')]
     if resume or reflash:
         identity = c.wait_mode(None)
         product = c.verify_product(identity)
@@ -744,6 +861,11 @@ def factory_install(c, *, erase_foreign=False, update_only=False, reflash=False)
 def execute(a,action):
     import serial
     c=None
+    bundle=None
+    if getattr(a,'bundle',None):
+        if action not in ('runtime-install','app-install'): raise ValueError('Bundle only supports Runtime/App updates')
+        from firmware_bundle import Bundle
+        bundle=Bundle(a.bundle) # Validate every payload before opening a device.
     try:
         if action=='factory-install':
             c=Client(a,open_serial=False)
@@ -796,7 +918,13 @@ def execute(a,action):
             print(json.dumps(factors,indent=2))
             return
         identity=c.identity(); print('Device:',json.dumps(identity))
+        prepare=getattr(a,'prepare_device',None)
+        if prepare: prepare(a)
         c.verify_product(identity)
+        selected=None
+        if bundle:
+            selected=bundle.select(c.request(1),c.request(2))
+            a.p=selected['profile']
         if action=='device-info':
             return
         if action=='iap-protection':
@@ -810,9 +938,9 @@ def execute(a,action):
             print(json.dumps(c.board_info(),indent=2)); return
         if action=='iap-enter': c.enter(); return
         if action=='runtime-install':
-            data=Path(getattr(a,'runtime_file',None) or a.base/'runtime/tinyspec_runtime.bin').read_bytes(); validate_runtime(data,a.p)
+            data=bundle.data(selected,'runtime') if bundle else Path(getattr(a,'runtime_file',None) or a.base/'runtime/tinyspec_runtime.bin').read_bytes(); validate_runtime(data,a.p)
             started=install_runtime(c,data)
-            expected=getattr(a,'runtime_expected',None)
+            expected={'api':selected['profile']['api_version'],'ram':selected['ram_base']} if bundle else getattr(a,'runtime_expected',None)
             if expected and any(started.get(key)!=value for key,value in expected.items()):
                 raise ValueError('Runtime was installed and started, but API/RAM does not match the SDK; '
                                  'do not install Apps until the release is checked')
@@ -864,7 +992,7 @@ def execute(a,action):
             if not c.app_info()['auto_start']: raise ValueError('Default startup not enabled')
             return
         if action=='app-install':
-            data=Path(getattr(a,'app_file',None) or a.base/'apps'/a.app/(a.app+'.xapp')).read_bytes()
+            data=bundle.data(selected,'app') if bundle else Path(getattr(a,'app_file',None) or a.base/'apps'/a.app/(a.app+'.xapp')).read_bytes()
             install_app(c,data,identity,info)
             set_install_clock(c)
             print('App committed; start with make app-start'); return

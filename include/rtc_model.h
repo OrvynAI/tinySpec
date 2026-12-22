@@ -5,11 +5,6 @@
 
 #define RTC_MIN_EPOCH_MS INT64_C(1577836800000)
 #define RTC_MAX_EPOCH_MS INT64_C(4102444800000)
-#define RTC_INITIAL_PPM 10000
-#define RTC_REFERENCE_LIMIT_PPM 1000U
-#define RTC_REFERENCE_MARGIN_MS 50U
-#define RTC_MIN_TRAIN_MS INT64_C(600000)
-#define RTC_MIN_ERROR_SAMPLES 3U
 #define RTC_OFFSET_UNKNOWN INT64_MIN
 #define RTC_STATE_VERSION 1U
 #define RTC_SOURCES 63U
@@ -55,91 +50,34 @@ static inline bool rtc_model_valid(const rtc_model_t *model, int64_t raw)
 static inline bool rtc_state_valid(const rtc_state_t *s)
 {
  return s && s->version == RTC_STATE_VERSION && !(s->sources & ~RTC_SOURCES) &&
-        s->interval >= 60 && s->interval <= RTC_MAX_INTERVAL &&
-        rtc_abs(s->model.drift_ppm) <= RTC_INITIAL_PPM && s->model.residual_ppm <= 100000;
+        s->interval >= 60 && s->interval <= RTC_MAX_INTERVAL;
 }
 
 static inline int64_t rtc_model_correction(const rtc_model_t *model, int64_t raw)
-{ return (raw - rtc_model_anchor(model)) * model->drift_ppm / (1000000 + model->drift_ppm); }
+{ (void)model; (void)raw; return 0; }
 
-/* A fresh reference must agree with the elapsed RTC time within the
- * accumulated rate allowance and both references' timing uncertainty. */
-static inline bool rtc_model_reference_plausible(const rtc_model_t *model, int64_t raw,
-                                                  int64_t reference, uint32_t uncertainty)
-{
- if (!rtc_model_valid(model, raw)) return true;
- uint32_t ppm = RTC_REFERENCE_LIMIT_PPM;
- if (model->samples >= RTC_MIN_ERROR_SAMPLES) {
-  uint32_t learned_margin = 3 * model->residual_ppm + 100;
-  if (learned_margin < ppm) ppm = learned_margin;
- }
- int64_t elapsed = raw - rtc_model_anchor(model);
- int64_t allowance = (int64_t)uncertainty + model->uncertainty_ms + RTC_REFERENCE_MARGIN_MS +
-                     elapsed * ppm / 1000000;
- int64_t corrected = raw - rtc_model_correction(model, raw);
- return rtc_abs(corrected - reference) <= allowance;
-}
-
-/* Positive drift means the device runs fast. Each accepted reference resets the
- * raw clock, so the next pre-adjustment offset directly measures accumulated drift. */
+/* Record a synchronization reference directly; deep-sleep clock accuracy is
+ * maintained by the hardware 40 MHz XTAL wake-stub calibration. */
 static inline bool rtc_model_observe(rtc_model_t *model, int64_t raw, int64_t reference,
                                      uint32_t uncertainty, uint32_t source)
 {
- if (!rtc_model_reference_plausible(model, raw, reference, uncertainty)) return false;
- int64_t elapsed = reference - model->last_ms;
+ if (!model || !rtc_valid(reference)) return false;
  bool known = rtc_model_valid(model, raw);
- int64_t offset = known ? raw - reference : RTC_OFFSET_UNKNOWN;
- if (model->training_elapsed_ms < 0) {
-  model->training_elapsed_ms = model->training_offset_ms = 0;
- } else if (known) {
-  if (elapsed > 0 && source == model->source) {
-   /* Accumulate short same-source intervals: intermediate time corrections
-    * telescope, so only the endpoint uncertainties enter the rate estimate. */
-   if (!model->training_elapsed_ms) model->training_uncertainty_ms = model->uncertainty_ms;
-   model->training_elapsed_ms += elapsed;
-   model->training_offset_ms += offset;
-   int64_t uncertainty_scaled = ((int64_t)uncertainty + model->training_uncertainty_ms) * 1000000;
-   if (model->training_elapsed_ms >= RTC_MIN_TRAIN_MS &&
-       uncertainty_scaled < model->training_elapsed_ms * RTC_REFERENCE_LIMIT_PPM) {
-    int64_t rate = model->training_offset_ms * 1000000 / model->training_elapsed_ms;
-    uint32_t noise = (uint32_t)(uncertainty_scaled / model->training_elapsed_ms);
-    if (rtc_abs(rate) <= RTC_REFERENCE_LIMIT_PPM) {
-     int32_t observed = (int32_t)rate;
-     uint32_t residual = (uint32_t)rtc_abs((int64_t)observed - model->drift_ppm) + noise;
-     if (!model->samples) {
-      model->drift_ppm = observed;
-      model->residual_ppm = noise + 100;
-     } else {
-      model->drift_ppm = (3 * model->drift_ppm + observed) / 4;
-      model->residual_ppm = (3 * model->residual_ppm + residual) / 4;
-     }
-     if (model->samples < UINT32_MAX) model->samples++;
-    }
-    model->training_elapsed_ms = model->training_offset_ms = 0;
-   }
-  } else {
-   model->training_elapsed_ms = model->training_offset_ms = 0;
-  }
- } else if (model->last_ms) {
-  model->samples = 0;
-  model->drift_ppm = 0;
-  model->residual_ppm = RTC_INITIAL_PPM;
-  model->training_elapsed_ms = model->training_offset_ms = 0;
- }
  model->last_ms = reference;
- model->offset_ms = offset;
+ model->offset_ms = known ? raw - reference : RTC_OFFSET_UNKNOWN;
+ model->training_elapsed_ms = 0;
+ model->training_offset_ms = 0;
+ model->training_uncertainty_ms = 0;
  model->uncertainty_ms = uncertainty;
+ model->samples = 0;
+ model->drift_ppm = 0;
+ model->residual_ppm = 0;
  model->source = source;
  return true;
 }
 
 static inline uint32_t rtc_model_error(const rtc_model_t *model, int64_t raw)
-{
- if (model->training_elapsed_ms < 0 || model->samples < RTC_MIN_ERROR_SAMPLES) return UINT32_MAX;
- uint32_t ppm = model->residual_ppm + 100;
- int64_t error = model->uncertainty_ms + (raw - rtc_model_anchor(model)) * ppm / 1000000;
- return error > UINT32_MAX ? UINT32_MAX : (uint32_t)error;
-}
+{ (void)model; (void)raw; return UINT32_MAX; }
 
 /* RTC service schedules NTP in microseconds to avoid lwIP's roughly 12-day
  * maximum timeout. Zero means that this source has yet to synchronize. */

@@ -1,6 +1,6 @@
 # tinySpec SDK
 
-本仓库包含完整 hello App 源码、公共 SDK、主机客户端、最小示例和匹配的 Runtime 二进制；不包含 Runtime/IAP 实现。由完整工程的 `make sdk-export` 生成。
+本仓库包含完整 hello App 源码、公共 SDK、主机客户端、最小示例，以及 legacy / ble-v2 两套分别匹配的 Runtime 与预编译 hello；不包含 Runtime/IAP 实现。由完整工程的 `make sdk-export` 生成。
 
 ```sh
 git clone git@github.com:OrvynAI/tinySpec.git
@@ -19,6 +19,16 @@ make app-build APP=hello GCC=/path/to/riscv32-esp-elf-gcc
 make app-install APP=hello PORT=/dev/cu.usbmodemXXXX
 make app-start PORT=/dev/cu.usbmodemXXXX
 ```
+
+`make app-build` 默认构建两套布局，输出分别位于 `build/layouts/legacy/apps/<name>/` 和 `build/layouts/ble-v2/apps/<name>/`。可用 `LAYOUT=legacy` 或 `LAYOUT=ble-v2` 只构建指定布局；安装时使用同样的参数。默认 `LAYOUT=auto`，安装前读取设备真实启动契约和分区边界，选择匹配的固件及 App RAM，未知或不匹配布局拒绝写入。
+
+原版固件分别在 `firmware/legacy/` 和 `firmware/ble-v2/`。恢复当前设备对应的官方 App：
+
+```sh
+make app-install PACKAGE=official PORT=/dev/cu.usbmodemXXXX
+```
+
+也可通过 `PACKAGE=/path/to/app.xapp` 安装自定义包，工具只接受匹配设备布局和 RAM 的包。SDK 不执行跨布局迁移；legacy 设备使用 legacy 产物，ble-v2 设备使用 ble-v2 产物。
 
 只有一个 App 槽。安装示例会替换官方 App，重新安装 hello 可恢复官方界面。安装后不会额外启动；下次重启按 App 的自动启动设置处理。
 
