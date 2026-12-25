@@ -13,6 +13,29 @@ ROOT = Path(__file__).resolve().parents[1]
 FACE = ROOT / "fonts/MiSans-Regular.ttf"
 INTER = ROOT / "fonts/Inter.ttf"
 
+def generate_connection_font(root):
+    connection = ["#pragma once", "typedef struct {unsigned short offset;unsigned char code,width,left,top,w,h;} UiConnectionGlyph;"]
+    for size, alphabet in [(10, ''.join(chr(c) for c in range(32,127))), (20, 'tinySpecHome Assistant')]:
+        f = ImageFont.truetype(str(INTER), size, layout_engine=ImageFont.Layout.BASIC)
+        axes = f.get_variation_axes()
+        f.set_variation_by_axes([500 if a['name'] == b'Weight' else a['minimum'] if a['name'] == b'Optical size' else a['default'] for a in axes])
+        entries, data = [], []
+        for ch in sorted(set(alphabet)):
+            mask, (left, top) = f.getmask2(ch, mode='L', anchor='ls')
+            w,h = mask.size
+            advance=max(round(f.getlength(ch)),max(0,left)+w)
+            x=max(0,left); y=max(0,round(size*.85)+top)
+            entries.append((len(data),ord(ch),advance,x,y,w,h))
+            for i in range(0,w*h,2):
+                a=round(mask[i]*15/255)
+                b=round(mask[i+1]*15/255) if i+1<w*h else 0
+                data.append((a<<4)|b)
+        connection.append(f'static const UiConnectionGlyph ui_connection_{size}[] = {{')
+        connection.extend(' {'+','.join(map(str,e))+'},' for e in entries)
+        connection.append('};')
+        connection.append(f'static const unsigned char ui_connection_{size}_alpha[] = {{'+','.join(map(str,data))+'};')
+    (root/'apps/hello/include/ui_connection_font.h').write_text('\n'.join(connection)+'\n')
+
 def main():
     root = ROOT
     sources = (
@@ -99,27 +122,7 @@ def main():
     out.append("};")
     # Compact independent Inter assets for connection pages and battery digits.
     # Keep these separate so importing a status icon does not retain the entire UI font payload.
-    connection = ["#pragma once", "typedef struct {unsigned short offset;unsigned char code,width,left,top,w,h;} UiConnectionGlyph;"]
-    for size, alphabet in [(10, ''.join(chr(c) for c in range(32,127))), (20, 'tinySpec')]:
-        f = ImageFont.truetype(str(INTER), size, layout_engine=ImageFont.Layout.BASIC)
-        axes = f.get_variation_axes()
-        f.set_variation_by_axes([500 if a['name'] == b'Weight' else a['minimum'] if a['name'] == b'Optical size' else a['default'] for a in axes])
-        entries, data = [], []
-        for ch in sorted(set(alphabet)):
-            mask, (left, top) = f.getmask2(ch, mode='L', anchor='ls')
-            w,h = mask.size
-            advance=max(round(f.getlength(ch)),max(0,left)+w)
-            x=max(0,left); y=max(0,round(size*.85)+top)
-            entries.append((len(data),ord(ch),advance,x,y,w,h))
-            for i in range(0,w*h,2):
-                a=round(mask[i]*15/255)
-                b=round(mask[i+1]*15/255) if i+1<w*h else 0
-                data.append((a<<4)|b)
-        connection.append(f'static const UiConnectionGlyph ui_connection_{size}[] = {{')
-        connection.extend(' {'+','.join(map(str,e))+'},' for e in entries)
-        connection.append('};')
-        connection.append(f'static const unsigned char ui_connection_{size}_alpha[] = {{'+','.join(map(str,data))+'};')
-    (root/'apps/hello/include/ui_connection_font.h').write_text('\n'.join(connection)+'\n')
+    generate_connection_font(root)
     battery=['#pragma once', '/* Inter Medium 8px, native grayscale coverage, 6x10 cells. */', 'static const unsigned char ui_battery_alpha[10][30] = {']
     f=ImageFont.truetype(str(INTER),8,layout_engine=ImageFont.Layout.BASIC)
     axes=f.get_variation_axes()
@@ -142,4 +145,8 @@ def main():
     (root / "apps/hello/include/ui_font_assets.h").write_text("\n".join(out) + "\n")
 
 if __name__ == "__main__":
-    main()
+    import sys
+    if sys.argv[1:]==["--connection-only"]:
+        generate_connection_font(ROOT)
+    else:
+        main()

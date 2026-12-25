@@ -19,6 +19,13 @@ if os.name == 'nt':
 else:
     import fcntl
 
+# macOS tcflush/tcsetattr disconnects raise termios.error, not OSError.
+try:
+    import termios
+    SERIAL_IO_ERRORS = (OSError, termios.error)
+except ImportError:
+    SERIAL_IO_ERRORS = (OSError,)
+
 
 def lock_port_file(handle):
     if os.name != 'nt':
@@ -412,6 +419,9 @@ def set_install_clock(c):
         if len(reply) != 56 or struct.unpack_from('<II', reply) != (1, 1):
             raise ValueError('Runtime did not confirm a valid RTC clock')
     except DeviceStatusError as error:
+        if error.status == 9:
+            print('RTC write skipped: clock disabled.', flush=True)
+            return
         if error.status in (4, 5):
             print('RTC write skipped: Runtime does not support install-time clock setting.', flush=True)
             return
@@ -503,6 +513,32 @@ def iap_protection(c):
     return dict(version=version,ready=bool(ready),status=status,error=error,calibration_pending=pending)
 
 
+def start_iap_stub(rom, timeout=3):
+    """Bound stub setup on macOS/POSIX, including a blocked serial read.
+
+    This deadline is disarmed before returning a loader: it never surrounds
+    Flash writes or causes a timed-out mutation to be replayed.
+    """
+    import esptool
+    import signal
+    import threading
+    if not hasattr(signal,'setitimer') or threading.current_thread() is not threading.main_thread():
+        return esptool.run_stub(rom)
+    previous_handler=signal.getsignal(signal.SIGALRM)
+    previous_timer=signal.getitimer(signal.ITIMER_REAL)
+    # Respect an embedding caller's existing alarm rather than replacing it.
+    if previous_timer[0]:return esptool.run_stub(rom)
+    def expired(signum,frame):
+        raise TimeoutError(f'IAP stub startup exceeded {timeout:g}s; no Flash writes started')
+    signal.signal(signal.SIGALRM,expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL,timeout)
+        return esptool.run_stub(rom)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL,0)
+        signal.signal(signal.SIGALRM,previous_handler)
+
+
 @contextlib.contextmanager
 def connect_iap_stub(c, *, require_blank):
     """Reconnect by USB identity and fall back to ROM before any Flash operation."""
@@ -511,7 +547,7 @@ def connect_iap_stub(c, *, require_blank):
     from serial.tools.list_ports import comports
 
     retryable=bool(c.native_usb and c.serial_id)
-    attempts=3 if retryable else 1
+    attempts=2 if retryable else 1
     use_rom=False
     for attempt in range(attempts+1):
         stack=contextlib.ExitStack()
@@ -524,8 +560,8 @@ def connect_iap_stub(c, *, require_blank):
             if c.serial_id and (require_blank or c.native_usb) and device_id!=c.serial_id.replace(':','').upper():
                 raise ValueError(f'ROM device {device_id} does not match USB identity {c.serial_id}')
             starting_stub=not use_rom
-            esp=esptool.run_stub(rom) if starting_stub else rom
-        except (FatalError,OSError) as error:
+            esp=start_iap_stub(rom) if starting_stub else rom
+        except (FatalError, *SERIAL_IO_ERRORS) as error:
             stack.close()
             if use_rom or not retryable: raise
             if attempt==attempts-1:
@@ -703,7 +739,7 @@ def backup_iap_flash(c,esp):
     return directory
 
 
-def flash_iap(c, *, require_blank, initialize_nvs, erase_foreign=False):
+def flash_iap(c, *, require_blank, initialize_nvs, erase_foreign=False, watch_reflash=False):
     import esptool
     from esptool.util import FatalError
     a=c.a
@@ -745,7 +781,8 @@ def flash_iap(c, *, require_blank, initialize_nvs, erase_foreign=False):
                                          'For an installed board use runtime-install and app-install.')
             else:
                 from iap_recovery import prepare_iap_flash
-                backup_iap_flash(c,esp)
+                if not watch_reflash:
+                    backup_iap_flash(c,esp)
                 prepare_iap_flash(esp,flash_size)
             esptool.write_flash(esp,plan['segments'],**plan['manifest']['flash_settings'])
             esptool.reset_chip(esp,'watchdog-reset')
@@ -755,6 +792,56 @@ def flash_iap(c, *, require_blank, initialize_nvs, erase_foreign=False):
 
 def flash_blank_iap(c, *, erase_foreign=False):
     flash_iap(c, require_blank=True, initialize_nvs=True, erase_foreign=erase_foreign)
+
+
+def prepare_factory_watch(c):
+    """Classify in ROM before mutation; return whether to preserve installed IAP."""
+    import esptool
+    from iap_recovery import detect_flash_layout, prepare_iap_flash
+    from profile import available_profiles
+    a=c.a
+    print('Factory stage 1/3: automatically identifying IAP/layout before install',flush=True)
+    plan=iap_flash_plan(a,True)  # Validate frozen target artifacts before opening ROM.
+    c.close_serial()
+    with connect_iap_stub(c,require_blank=False) as esp:
+        esptool.attach_flash(esp)
+        size=a.p['flash_size']
+        if esp.flash_id()>>16!=size.bit_length()-1:
+            raise ValueError('Detected Flash capacity does not match the factory profile')
+        if esp.IS_STUB is False:esp.flash_set_parameters(size)
+        # Search all possible IAP locations, including boards whose table was erased.
+        identify_end=max(p['runtime_address'] for p in available_profiles(a).values())
+        prefix=esp.read_flash(0,identify_end)
+        if len(prefix)!=identify_end or hashlib.md5(prefix,usedforsecurity=False).hexdigest()!=esp.flash_md5sum(0,len(prefix)):
+            raise ValueError('Factory identification readback mismatch; no writes performed')
+        from runtime_version import image_version
+        ours=any(prefix[offset+80:offset+112].split(b'\0',1)[0]==b'tinyspec_iap' and
+                 image_version(prefix[offset:offset+112]) is not None
+                 for offset in range(0,len(prefix)-111,4096))
+        if ours:
+            installed=detect_flash_layout(esp,available_profiles(a))
+            if installed['layout']==a.p['layout']:
+                print('Compatible tinySpec IAP detected; automatically resuming factory install.',flush=True)
+                esptool.reset_chip(esp,'watchdog-reset')
+                return True
+            print(f"Migrating tinySpec layout {installed['layout']} -> {a.p['layout']}; replacing Runtime/App.",flush=True)
+        else:
+            print('No tinySpec IAP found; replacing foreign/blank firmware.',flush=True)
+        # Factory station intentionally skips full backups; preserve calibration in place.
+        cal_start=plan['cal_start'];cal_end=plan['cal_end']
+        calibration=esp.read_flash(cal_start,cal_end-cal_start)
+        if len(calibration)!=cal_end-cal_start or hashlib.md5(calibration,usedforsecurity=False).hexdigest()!=esp.flash_md5sum(cal_start,len(calibration)):
+            raise ValueError('Calibration readback mismatch; no writes performed')
+        prepare_iap_flash(esp,size)
+        for start,end in ((0,cal_start),(cal_end,size)):
+            esptool.erase_region(esp,start,end-start)
+            if esp.flash_md5sum(start,end-start)!=hashlib.md5(b'\xff'*(end-start),usedforsecurity=False).hexdigest():
+                raise ValueError('Factory migration erase verification failed')
+        esptool.write_flash(esp,plan['segments'],**plan['manifest']['flash_settings'])
+        if esp.read_flash(cal_start,len(calibration))!=calibration:
+            raise ValueError('Factory calibration changed during migration')
+        esptool.reset_chip(esp,'watchdog-reset')
+        return False
 
 
 def factory_payload(a):
@@ -777,7 +864,7 @@ def factory_payload(a):
     return runtime,app,ram
 
 
-def factory_install(c, *, erase_foreign=False, update_only=False, reflash=False):
+def factory_install(c, *, erase_foreign=False, update_only=False, reflash=False, auto_iap=False):
     from project import app_directory
     from factory_checks import check_board, check_radios, report, report_uv_sensor, summarize
 
@@ -801,9 +888,12 @@ def factory_install(c, *, erase_foreign=False, update_only=False, reflash=False)
             c.enter() # Cooperatively stop the App before entering ROM to reset NVS.
     else:
         payloads={a.p.get('layout','legacy'):factory_payload(a)}
-    if reflash:
+    if auto_iap and not resume and not reflash:
+        resume=prepare_factory_watch(c)
+        if resume:reset_factory_nvs(c)
+    elif reflash:
         print('Factory stage 1/3: entering ROM and reflashing IAP', flush=True)
-        flash_iap(c, require_blank=False, initialize_nvs=True)
+        flash_iap(c, require_blank=False, initialize_nvs=True, watch_reflash=auto_iap)
     elif resume:
         print('Factory stage 1/3: resetting user configuration; preserving installed IAP', flush=True)
         reset_factory_nvs(c)
@@ -850,7 +940,8 @@ def factory_install(c, *, erase_foreign=False, update_only=False, reflash=False)
         finally:
             result = start_app(c, info)
         print('Factory install complete:', json.dumps(result), flush=True)
-        check_board(c, checks, a.key_timeout)
+        if auto_iap:check_board(c, checks, a.key_timeout, unattended=True)
+        else:check_board(c, checks, a.key_timeout)
     except (OSError, ValueError, struct.error) as error:
         report(checks, 'Hardware check error', False, error=str(error))
     finally:

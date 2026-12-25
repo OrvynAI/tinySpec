@@ -2258,6 +2258,8 @@ static int plant_graph(const RuntimeApi *a,const RuntimePlant *p,int valid)
  plant_geometry(p,valid);
  RuntimeDisplayRegion region={.x=16,.y=54,.width=288,.height=62};
  if(a->display_stream_begin(&region,sizeof(region)))return -1;
+ uint16_t column_colors[288];
+ for(unsigned x=0;x<288;x++)column_colors[x]=color(380+x*400/287);
  unsigned row=0;int ok=1;
  while(row<62){
   if(a->should_stop()){ok=0;break;}
@@ -2271,7 +2273,7 @@ static int plant_graph(const RuntimeApi *a,const RuntimePlant *p,int valid)
     int d=delta<0?-delta:delta;line+=d>=256?0:256-(unsigned)d;
    }
    uint16_t bg=yy==61 || yy==20 || yy==40?0x18e3:0;
-   uint16_t full=color(380+x*400/287);
+   uint16_t full=column_colors[x];
    uint16_t c=valid?blend(bg,full,fill/8):bg;
    if(valid)c=blend(c,full,line/4);
    b.pixels[y*b.stride+x]=c;

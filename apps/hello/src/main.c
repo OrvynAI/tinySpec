@@ -1,7 +1,11 @@
 #include "runtime_api.h"
 #include "self_check.h"
 #include "wifi_setup.h"
+#include "status_bar.h"
 #include "ble_console.h"
+#include "ha_console.h"
+static HaConsole *connection_state;
+#define connection_ha (connection_state->selected)
 #include "sensor_telemetry.h"
 #include "spectrum_display.h"
 #include "auto_backlight.h"
@@ -63,7 +67,11 @@ static void focus_page(const RuntimeApi *api,unsigned page)
 static void enter_connection_page(const RuntimeApi *api,unsigned page)
 {
  if(page==3) {ble_console_shutdown(api);wifi_setup_enter(api);}
- else {
+ else if(connection_ha) {
+  ble_console_shutdown(api);wifi_setup_shutdown(api);
+  status_bar_wifi(api,0,0);status_bar_bluetooth(api,0,0);
+  ha_console_enter(api,connection_state);
+ } else {
   ble_console_show_starting(api);
   wifi_setup_shutdown(api);
   ble_console_enter(api);
@@ -72,6 +80,7 @@ static void enter_connection_page(const RuntimeApi *api,unsigned page)
 static void navigate_page(const RuntimeApi *api,unsigned from,unsigned to,int save_sleep_state)
 {
  spectrum_hold_cancel();
+ if(from!=6 || to!=6)connection_ha=0;
  if(from==3 && to!=6)wifi_setup_leave(api);
  if(from==6)ble_console_leave(api);
  focus_page(api,to);
@@ -90,7 +99,9 @@ static unsigned remote_page_mask(const RuntimeApi *api,const RuntimeSettings *pr
 }
 static void switch_connection_tab(const RuntimeApi *api,unsigned *page)
 {
- if(*page==3)*page=6;else *page=3;
+ if(*page==3){*page=6;connection_ha=0;}
+ else if(!connection_ha)connection_ha=1;
+ else {*page=3;connection_ha=0;}
  enter_connection_page(api,*page);
  if(api->version>=0x10010 && api->size>=offsetof(RuntimeApi,save_sleep_state)+sizeof(api->save_sleep_state) && api->save_sleep_state)
   api->save_sleep_state(*page);
@@ -173,6 +184,7 @@ static BootClockResult boot_clock_gate(const RuntimeApi *api,int calibration_res
 }
 int app_main(const RuntimeApi *api)
 {
+ HaConsole connection={0};connection_state=&connection;
  static const char ok[] = "tinySpec hello: data/bss OK";
  static const char bad[] = "tinySpec hello: data/bss FAILED";
  int ble_recording=0,plant_recording=0;
@@ -203,6 +215,7 @@ int app_main(const RuntimeApi *api)
  int remote_standby=0,remote_notice=0,remote_standby_wireless=0,remote_sync_enabled=0,usb_remote_session=0,remote_revoke_pulse=0;
  uint32_t remote_notice_at=0,usb_remote_last_rx=0;
  int charging_view=0,charging_first=0,charging_dismissed=0,charging_wait_release=0;
+ int usb_power_seen=0,usb_was_powered=0;
  uint32_t released_at=0;
  unsigned remote_gesture=0;
  uint32_t remote_started=0;
@@ -290,7 +303,8 @@ int app_main(const RuntimeApi *api)
    if(requested>=RUNTIME_REMOTE_PAGE_BASE && requested<RUNTIME_REMOTE_PAGE_BASE+RUNTIME_REMOTE_PAGE_COUNT) {
     unsigned target=requested-RUNTIME_REMOTE_PAGE_BASE;
     if(remote_ready&(1U<<(target+1))) {
-     int redraw=target!=page || charging_view || screen_off || remote_standby || remote_notice;
+     int redraw=target!=page || (target==6 && connection_ha) || charging_view || screen_off || remote_standby || remote_notice;
+     if(target==6)connection_ha=0;
      if(screen_off)auto_backlight_screen_on(api);
      if(charging_view)charging_dismissed=1;
      if(!wifi_setup_has_client(api) && !ble_console_connected()){usb_remote_session=1;usb_remote_last_rx=sampled_at;}
@@ -335,6 +349,8 @@ int app_main(const RuntimeApi *api)
   RuntimePowerReading power={0};
   int power_known=api->power_read && api->power_read(&power,sizeof(power))==0;
   int powered=power_known && (power.flags&RUNTIME_POWER_USB);
+  int usb_inserted=power_known && usb_power_seen && powered && !usb_was_powered;
+  if(power_known){usb_power_seen=1;usb_was_powered=powered;}
   if(power_known && (power.flags&RUNTIME_POWER_USB_HOST) && !auto_backlight_can_blank())last_activity=sampled_at;
   if(power_known && !powered)charging_dismissed=0;
   if(charging_view && power_known && !powered) {
@@ -402,6 +418,13 @@ int app_main(const RuntimeApi *api)
     last_activity=sampled_at;
     goto poll_services;
    }
+   /* VBUS insertion wakes the notice without revoking the BLE/Wi-Fi host.
+    * Track only valid readings: a failed read is not an unplug event. */
+   if(usb_inserted) {
+    if(screen_off)auto_backlight_screen_on(api);
+    screen_off=0;remote_notice=1;remote_notice_at=sampled_at;
+    remote_notice_draw(api,wifi_setup_has_client(api),ble_console_connected());
+   }
    if(screen_off) {
     if(!key_down)holding=0;
     else if(!holding) {
@@ -457,6 +480,10 @@ int app_main(const RuntimeApi *api)
    }
   }
   if(screen_off) {
+   if(usb_inserted) {
+    auto_backlight_screen_on(api);
+    screen_off=0;
+   }
    if(!key_down)holding=0;
    else if(!holding) {
     auto_backlight_screen_on(api);
@@ -544,7 +571,9 @@ int app_main(const RuntimeApi *api)
    int settled=pending_click;
    pending_click=0;
    if(settled==2) {
-     if(page==3) {
+     if(page==6 && connection_ha) {
+      ha_console_toggle(api,connection_state);
+     } else if(page==3) {
       wifi_setup_connect_saved(api);
      } else if(page==9 || page==APP_PAGE_FLASH || page==APP_PAGE_BLUE_LIGHT) {
       spectrum_display_glass_reference(api);
@@ -627,7 +656,11 @@ start_recording:
    last_activity=api->millis();
   }
   ble_console_poll(api);
-  if(!remote_standby && page!=3 && page!=6) {
+  if(page==6 && connection_ha && !screen_off && !remote_standby)ha_console_poll(api,connection_state);
+  if(!screen_off && !remote_standby)status_bar_poll(api);
+  /* Plant rendering must not hide the next physical press while a click
+   * sequence is settling. Telemetry callbacks also draw, so defer both. */
+  if(!remote_standby && page!=3 && page!=6 && !(page==8 && pending_click)) {
    sensor_telemetry_poll(api);
    if(!screen_off)spectrum_display_animate(api);
   }

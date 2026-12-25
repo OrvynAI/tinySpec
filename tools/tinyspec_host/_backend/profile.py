@@ -66,7 +66,9 @@ def generated(p, base):
             f.write(s); temp=f.name
         os.replace(temp,path)
     fields='calibration_address calibration_size iap_partition_size flash_protected_end profile_id boot_profile_id mmu_page runtime_address runtime_partition_size runtime_region_size app_region_offset app_region_size irom drom text_max rodata_max ram_size stack_min stack_default stack_max api_version'.split()
-    write(d/'layout.h','#pragma once\n/* Generated from targets/esp32c3/profile.json. */\n'+''.join(f'#define L_{k.upper()} 0x{p[k]:x}U\n' for k in fields))
+    # Reserved invalid HA sleep token (failure level 7), outside App sleep tags.
+    recovery = '#define L_RTC_RESLEEP_FAILED 0x4841ffffU\n' if p['layout']=='ble-v2' else ''
+    write(d/'layout.h','#pragma once\n/* Generated from targets/esp32c3/profile.json. */\n'+''.join(f'#define L_{k.upper()} 0x{p[k]:x}U\n' for k in fields)+recovery)
     partition=f'''# Name, Type, SubType, Offset, Size, Flags
 tcs_cal,data,0x40,0x{p['calibration_address']:x},0x{p['calibration_size']:x},
 iap,app,factory,0x10000,0x{p['iap_partition_size']:x},

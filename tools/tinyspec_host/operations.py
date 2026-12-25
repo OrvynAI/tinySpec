@@ -5,7 +5,7 @@ import os
 import struct
 
 from .common import InvalidResponse, kind_number, sensor_record
-from .connection import connection_requests, mqtt_requests
+from .connection import connection_requests, mqtt_requests, ha_reporting_requests
 
 SETTINGS_FIELDS = (
     'version battery_percent blue_percent backlight_auto manual_permille idle_timeout_s '
@@ -18,7 +18,7 @@ RECORDER_FIELDS = (
 ).split()
 PUBLIC_COMMANDS = {
     'command', 'read', 'waveform', 'backlight', 'settings', 'network', 'recorder',
-    'board', 'boot', 'app', 'flash', 'live', 'info', 'ha', 'connection', 'mqtt',
+    'board', 'boot', 'app', 'flash', 'live', 'info', 'ha', 'connection', 'mqtt', 'rtc',
 }
 
 
@@ -50,10 +50,18 @@ def operation(args, device):
     command, action = args.command, args.action
     if command == 'command':
         return {'hex': (yield args.op, bytes.fromhex(args.hex)).hex()}
+    if command == 'rtc':
+        request = bytes([5]) if action == 'status' else bytes([5, action == 'enable'])
+        enabled, = unpack('<B', (yield 0x8c, request))
+        if enabled > 1 or (action != 'status' and enabled != request[1]):
+            raise InvalidResponse('Unexpected RTC switch state')
+        return {'enabled': bool(enabled)}
     if command == 'connection':
         return (yield from connection_requests(action,link=args.link,mode=args.data_mode))
     if command == 'mqtt':
         options=dict(mode=args.data_mode)
+        if action=='sleep-configure':
+            options.update(sleep_enabled=None if args.sleep_enabled is None else args.sleep_enabled=='on',sleep_interval_s=args.interval_s)
         if action=='configure':
             tls=args.mqtt_transport=='tls'
             if tls and not args.ca:raise ValueError('Supply --ca for TLS')
@@ -61,6 +69,8 @@ def operation(args, device):
             options.update(broker=args.broker,port=args.broker_port,interval_s=args.interval_s if args.interval_s is not None else 10,username=args.username,password=password,ca=args.ca.read_bytes() if tls else None,tls=tls)
         return (yield from mqtt_requests(action,**options))
     if command == 'ha':
+        if action.startswith('reporting-'):
+            return (yield from ha_reporting_requests(action.removeprefix('reporting-')))
         if action in ('live-status', 'live-enable', 'live-disable'):
             request = b'' if action == 'live-status' else bytes([action == 'live-enable'])
             enabled, = unpack('<B', (yield 0x8f, request))

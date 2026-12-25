@@ -61,8 +61,8 @@
     "legacy": {},
     "ble-v2": {
       "profile_id": 1414742921,
-      "boot_profile_id": 1414742917,
-      "compatible_boot_profiles": [],
+      "boot_profile_id": 1414742922,
+      "compatible_boot_profiles": [1414742917],
       "legacy_identity_profiles": {},
       "iap_partition_size": 458752,
       "flash_protected_end": 524288,

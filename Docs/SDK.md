@@ -80,6 +80,11 @@ git push origin tag <tag-name>
 
 ### 双仓库 Release
 
+- 每次发行必须在 COS JSON 内保存详细中英文双语更新说明：`notes` 提供可直接显示的完整说明，`changelog` 按新增、改进、修复、兼容变化等分类列出条目，注明 Runtime/App 归属、具体行为变化、使用入口及适用范围；同时记录升级要求、已知问题和实际验证范围。与上一正式发行逐项核对，不用笼统文案或外链代替内容，不把源码变化当作已交付功能。GitHub/Gitee Release 说明与 JSON 中的事实保持一致。
+
+- 每次 SDK 正式发行同时向 COS 发布该冻结 SDK 内的 Runtime `.bin` 和完整 hello App `.xapp`，并更新固定的 `firmware/latest.json`。COS 面向用户提供二进制下载；每项记录 SDK 标签关联及 Runtime/App 各自版本，详见 [COS 固件清单](https://tinspec-1391837347.cos.ap-guangzhou.myqcloud.com/firmware/latest.json)。必须从本次已验证 SDK 提取，不能重新构建另一份二进制作为同次发行。即使固件未变化也更新 SDK 发行关联，保留原 Runtime/App 版本号和哈希。
+- GitHub/Gitee 正式 Release、GitHub Latest 及 COS 二进制公开下载都核验通过后，最后更新固定清单并核验。服务之间没有原子事务；任一环节失败不得宣称整次发行完成，沿用同一 SDK 标签补齐，不为重试重新涨号。
+
 - 首发为 `v1.0`，常规 SDK 更新递增小版本（`v1.1`、`v1.2`…），有破坏性兼容变更时递增主版本并将小版本归零。以两边实际发布记录和标签为准。重复构建、验证与同一发行重试沿用原版本。
 - AI 在主机检查、SDK 校验和独立构建通过并同步 SDK 提交后，使用指向同一 SDK 提交的标签，在 [GitHub](https://github.com/OrvynAI/tinySpec/releases) 和 [Gitee](https://gitee.com/orvyn/tinySpec/releases) 创建同名正式 Release（`prerelease=false`）。发布说明记录变更、Runtime/API/App 版本及验证范围。有发行附件时，两边使用同一份已验证文件。
 - 每次正式发布新版 SDK 时，显式将 GitHub Release 设为 Latest。使用 GitHub Release API 时传入 `make_latest: "true"`，并在发布后确认 [GitHub Latest](https://github.com/OrvynAI/tinySpec/releases/latest) 指向本次发行标签。

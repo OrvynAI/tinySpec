@@ -48,6 +48,7 @@
 </fieldset><p id="settings-feedback" class="muted" role="status" aria-live="polite">进入此页面后读取设备配置。</p></form>
 <form id="rtc-form" class="card" aria-labelledby="rtc-title">
 <div class="card-heading"><h2 id="rtc-title">设备时钟</h2><button id="rtc-refresh" type="button" class="secondary">刷新时钟</button></div>
+<label class="toggle"><input type="checkbox" id="rtc-enabled" disabled>启用 RTC 时钟<span class="muted small">立即生效。关闭后停止校时、待机校正唤醒和启动时钟显示，保留同步设置。</span></label>
 <fieldset id="rtc-fields" disabled>
 <div class="settings-grid">
 <div><strong>当前设备时间</strong><p id="rtc-time">—</p></div>
@@ -61,7 +62,7 @@
 <label class="toggle"><input type="checkbox" id="rtc-wifi">Wi-Fi 主机<span class="muted small">打开热点控制台时，若设备时间无效或已到同步周期，使用当前终端时间自动对时。</span></label>
 <label class="toggle"><input type="checkbox" id="rtc-ntp">设备 NTP</label>
 <label class="toggle"><input type="checkbox" id="rtc-boot-ntp">开机自动 NTP<span class="muted small">到达同步周期或时间无效时，通过已保存的 Wi-Fi 尝试同步。</span></label>
-<label class="toggle"><input type="checkbox" id="rtc-boot-screen">启动时钟确认页<span class="muted small">显示时钟后，3 秒内按键进入测量，否则返回待机。</span></label>
+<label class="toggle"><input type="checkbox" id="rtc-boot-screen">启动时钟确认页<span class="muted small">显示时钟后，5 秒内按键进入测量，否则返回待机。</span></label>
 <label>同步周期（秒）<input id="rtc-interval" type="number" min="60" max="2592000" step="1" required></label>
 <label>设备时区（相对 UTC 的分钟数）<input id="rtc-zone" type="number" min="-720" max="840" step="1" required></label>
 </div>

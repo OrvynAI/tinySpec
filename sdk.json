@@ -63,12 +63,12 @@
         "calibration_size": 4096,
         "layout": "legacy"
       },
-      "ram_base": 1070226112,
+      "ram_base": 1070218432,
       "arch": "rv32imc_zicsr_zifencei",
       "abi": "ilp32",
-      "runtime_sha256": "bbf0c9b018de2e182ba57d5e929e7e79d213f4e9d1bfbd9b2cbffa32868c7d2d",
+      "runtime_sha256": "095a7fbbb321c2c7ceaa12cef3c548d900ffd139bf1a9e621f92d5b1640384d3",
       "official_app": "hello",
-      "official_app_version": 162,
+      "official_app_version": 172,
       "firmware_directory": "firmware/legacy"
     },
     "ble-v2": {
@@ -97,8 +97,10 @@
         "flash_mode": "dio",
         "flash_frequency": "40m",
         "compiler_version": "15.2.0",
-        "boot_profile_id": 1414742917,
-        "compatible_boot_profiles": [],
+        "boot_profile_id": 1414742922,
+        "compatible_boot_profiles": [
+          1414742917
+        ],
         "legacy_identity_profiles": {},
         "idf_compatible_commits": [
           "a602e67b0bf9ee0806dc4e1df7afc9affedf5c33"
@@ -112,12 +114,12 @@
         "calibration_size": 4096,
         "layout": "ble-v2"
       },
-      "ram_base": 1070205056,
+      "ram_base": 1070203632,
       "arch": "rv32imc_zicsr_zifencei",
       "abi": "ilp32",
-      "runtime_sha256": "256c09c366bac2da442f6bedc5aa41877924aad64e25b1b97fbc4d444e3b4c82",
+      "runtime_sha256": "2b8f5a03d0292e807473705d6ce2b0d06174cc8863c3c87f422a325248375f9e",
       "official_app": "hello",
-      "official_app_version": 162,
+      "official_app_version": 172,
       "firmware_directory": "firmware/ble-v2"
     }
   }

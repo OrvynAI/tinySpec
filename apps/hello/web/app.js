@@ -87,10 +87,11 @@ const TinySpecData = (() => {
   function json(session,rows) {return JSON.stringify({schema:'tinyspec.measurements.v1',exportedAt:new Date().toISOString(),
     units:{plant:'ppfd_milli in milli-µmol/m²/s; dose in mol/m² for the recording session',relative_spectrum:'start_nm/step_nm and 401 peak-normalized Runtime values (max 65535); device display uses 51 native 8 nm knots',device_ms:'milliseconds since Runtime boot',illuminance:'millilux',color_xy:'millionths',cct:'kelvin',ra:'signed int32 milli-points; 4294967295=inapplicable',spectral:'raw counts',uv:'raw count; not UV index',flicker:'count=1: FD_STATUS; count=8: reserved, frequency mHz, nominal Fs mHz, samples, nominal window us, modulation per mille, status, peak energy per mille; estimates only'},
     note:'Experimental estimates. Available calibration IDs, relative spectra and raw readings are retained. capturedAt is the phone clock. Records live in this browser origin.',session,samples:rows},null,2);}
-  function rtcRequest(op,{sources,interval,zone,utcMs,uncertainty}={}){
-    const bytes=new DataView(new ArrayBuffer([2,18,10,zone===undefined?2:6][op]));
+  function rtcRequest(op,{enabled,sources,interval,zone,utcMs,uncertainty}={}){
+    const bytes=new DataView(new ArrayBuffer([2,18,10,zone===undefined?2:6,10,enabled===undefined?2:3][op]));
     bytes.setUint8(0,0x8c);
     bytes.setUint8(1,op);
+    if(op===5 && enabled!==undefined)bytes.setUint8(2,Number(enabled));
     if(op===1){
       bytes.setBigInt64(2,BigInt(utcMs),true);
       bytes.setUint32(10,uncertainty,true);
@@ -106,6 +107,7 @@ const TinySpecData = (() => {
     if(bytes.byteLength<4 || bytes.getUint8(0)!==3 || bytes.getUint8(1)!==0x8c || bytes.getUint8(3)!==0)return null;
     const status=bytes.getUint8(2);
     if(status)return {status};
+    if(op===5)return bytes.byteLength===5 && bytes.getUint8(4)<=1?{enabled:!!bytes.getUint8(4)}:null;
     if(op===3){
       if(bytes.byteLength!==8)return null;
       const zone=bytes.getInt32(4,true);
@@ -124,6 +126,9 @@ if(typeof document!=='undefined') (async()=>{
   const $=id=>document.getElementById(id),D=TinySpecData;
   let language=0;
   const translations={
+    "启用 RTC 时钟": "Enable RTC clock",
+    "立即生效。关闭后停止校时、待机校正唤醒和启动时钟显示，保留同步设置。": "Applies immediately. Turning this off stops time sync, standby calibration wakes and the startup clock. Sync settings are retained.",
+    "时钟已关闭": "Clock off",
     "设备时钟": "Device clock",
     "刷新时钟": "Refresh clock",
     "当前设备时间": "Device time",
@@ -139,7 +144,7 @@ if(typeof document!=='undefined') (async()=>{
     "开机自动 NTP": "NTP at startup",
     "到达同步周期或时间无效时，通过已保存的 Wi-Fi 尝试同步。": "When the clock is invalid or sync is due, the device tries a saved Wi-Fi network.",
     "启动时钟确认页": "Startup clock confirmation",
-    "显示时钟后，3 秒内按键进入测量，否则返回待机。": "Press a button within 3 seconds to start measuring, or the device returns to standby.",
+    "显示时钟后，5 秒内按键进入测量，否则返回待机。": "Press a button within 5 seconds to start measuring, or the device returns to standby.",
     "同步周期（秒）": "Sync interval (seconds)",
     "设备时区（相对 UTC 的分钟数）": "Device time zone (minutes from UTC)",
     "1 天": "1 day",
@@ -765,6 +770,7 @@ if(typeof document!=='undefined') (async()=>{
   }
   const rtcSources=[[1,'usb','USB 主机'],[2,'ble','蓝牙主机'],[4,'wifi','Wi-Fi 主机'],[8,'ntp','设备 NTP'],
     [16,'boot-ntp'],[32,'boot-screen']];
+  let rtcEnabled=null;
   let rtcStatus=null,rtcZone=null,rtcReadAt=0,rtcBusy=false,rtcAutoPending=false,rtcLoadPending=false,rtcFeedback='';
   function rtcQuery(op,values){
     return enqueueRequest(async()=>{
@@ -793,7 +799,7 @@ if(typeof document!=='undefined') (async()=>{
   function renderRtcTime(){
     if(!rtcStatus || rtcZone===null)return;
     const displayedTime=rtcStatus.utcMs+Math.max(0,performance.now()-rtcReadAt);
-    $('rtc-time').textContent=rtcStatus.valid?rtcTime(displayedTime,rtcZone):t('时间无效');
+    $('rtc-time').textContent=rtcEnabled===false?t('时钟已关闭'):rtcStatus.valid?rtcTime(displayedTime,rtcZone):t('时间无效');
   }
   function setRtcStatus(status){
     rtcStatus=status;
@@ -815,6 +821,7 @@ if(typeof document!=='undefined') (async()=>{
   async function runRtc(operation,pending='正在读取'){
     if(rtcBusy)return;
     rtcBusy=true;
+    $('rtc-enabled').disabled=true;
     $('rtc-fields').disabled=$('rtc-refresh').disabled=true;
     rtcFeedback=pending;
     renderRtcStatus();
@@ -825,7 +832,9 @@ if(typeof document!=='undefined') (async()=>{
     }finally{
       rtcBusy=false;
       $('rtc-refresh').disabled=false;
-      $('rtc-fields').disabled=!rtcStatus || rtcZone===null;
+      $('rtc-enabled').checked=rtcEnabled!==false;
+      $('rtc-enabled').disabled=rtcEnabled===null;
+      $('rtc-fields').disabled=rtcEnabled===false || !rtcStatus || rtcZone===null;
       renderRtcStatus();
       if(rtcLoadPending){
         rtcLoadPending=false;
@@ -836,12 +845,22 @@ if(typeof document!=='undefined') (async()=>{
   function loadRtc(){
     if(rtcBusy){rtcLoadPending=true;return;}
     return runRtc(async()=>{
+      try{rtcEnabled=(await rtcQuery(5)).data.enabled;}
+      catch(error){
+        if(!['设备拒绝时钟参数','当前固件不支持时钟配置'].includes(error.message))throw error;
+        rtcEnabled=null;
+      }
       const {data:status}=await rtcQuery(0);
       const {data:{zone}}=await rtcQuery(3);
       setRtcStatus(status);rtcZone=zone;
       renderRtcConfig();
     });
   }
+  $('rtc-enabled').addEventListener('change',()=>runRtc(async()=>{
+    rtcEnabled=(await rtcQuery(5,{enabled:$('rtc-enabled').checked})).data.enabled;
+    rtcStatus=null;
+    rtcLoadPending=true;
+  },'正在保存'));
   $('rtc-refresh').addEventListener('click',loadRtc);
   document.querySelectorAll('[data-rtc-days]').forEach(button=>button.addEventListener('click',()=>{
     $('rtc-interval').value=String(Number(button.dataset.rtcDays)*86400);

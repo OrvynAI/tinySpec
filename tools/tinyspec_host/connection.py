@@ -8,6 +8,24 @@ import struct
 from .common import InvalidResponse
 
 
+def ha_reporting_requests(action='status'):
+    """Persistent master gate; probe v2 before writing to avoid legacy RAM-only pause."""
+    if action not in ('status', 'enable', 'disable'):
+        raise ValueError('Supply status, enable or disable')
+
+    def decode(raw):
+        if len(raw)!=4 or raw[0]!=2 or raw[1]>1 or raw[2:]!=b'\0\0':
+            raise InvalidResponse('Persistent HA control requires Runtime r116 or later')
+        return dict(enabled=not bool(raw[1]), persistent=True)
+
+    result=decode((yield 0x90,b'\x0c'))
+    if action!='status':
+        result=decode((yield 0x90,bytes([12,action=='disable'])))
+        if result['enabled']!=(action=='enable'):
+            raise InvalidResponse('HA reporting setting was not saved')
+    return result
+
+
 def mqtt_decode(raw):
     if len(raw) != 72 or raw[0] not in (2,3) or raw[1] > 1 or raw[2] > 1 or raw[3] & ~(15 if raw[0]==3 else 7):
         raise InvalidResponse('Unsupported MQTT configuration response')
@@ -35,8 +53,18 @@ def connection_decode(raw):
 
 
 def mqtt_requests(action, *, mode='compact', broker=None, port=None, interval_s=10,
-                  username='', password='', ca=None, tls=True):
+                  username='', password='', ca=None, tls=True, sleep_enabled=None, sleep_interval_s=None):
     """Configure broker/TLS through the same public protocol on every transport."""
+    if action in ('sleep-status','sleep-configure'):
+        request=b'\x0b'
+        if action=='sleep-configure':
+            if type(sleep_enabled) is not bool or type(sleep_interval_s) is not int or not 15<=sleep_interval_s<=3600:
+                raise ValueError('Supply sleep_enabled and sleep_interval_s 15..3600')
+            request+=struct.pack('<BH',sleep_enabled,sleep_interval_s)
+        raw=yield 0x90,request
+        if len(raw)!=4 or raw[0]!=1 or raw[1]>1 or not 15<=int.from_bytes(raw[2:],'little')<=3600:
+            raise InvalidResponse('Unsupported MQTT sleep response; update Runtime')
+        return dict(enabled=bool(raw[1]),interval_s=int.from_bytes(raw[2:],'little'))
     if mode not in ('compact','full'):
         raise ValueError('mode must be compact or full')
     if action == 'configure':

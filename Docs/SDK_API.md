@@ -150,6 +150,12 @@ USB Runtime、BLE v3 和 Wi-Fi 共用公共操作码 `0x69`，是否支持以 `0
 | `0x90` | 原生 MQTT TCP/TLS 配置：空读取；`0A transport` 选择 TCP=0 / verified TLS=1（r93+），需先禁用；`09 mode` 选择 full=0 / compact=1，需先禁用；字段与 CA 分片见 HA 项目配置工具。写入前关闭发布，保存后显式开启 | v3 脱敏状态 72 字节（flags bit2=compact、bit3=TCP，未设则 TLS）；v2 状态兼容按 TLS 读取；旧配置保留 TLS，TLS 启用需要 CA、TCP 不需要；新配置默认 compact，旧配置保持 full；`08` 诊断为四个 int32：TLS 错误、TLS 栈错误、证书标志、工作阶段 |
 | `0x91` | 统一连接状态，只读空请求；USB / Wi-Fi / BLE 相同 | 96 字节：前 72 为 0x90 脱敏状态，72=版本1，73=有效位（Wi-Fi/BLE/BTHome），74=Wi-Fi 模式，75=Wi-Fi connected/has_ip 位，76=BLE ready/advertising/connected 位，77=BTHome开关，78–79保留，80–83 IP，84–87 RSSI int32，88–91原因 int32，92–95设备毫秒 uint32；整数 LE |
 
+Runtime r111 在 `0x90` 增加休眠 MQTT 配置子命令 `0B`：单字节 `0B` 读取；`0B enabled:u8 interval_s:u16le` 保存（enabled 为 0/1，周期 15–3600 秒）。两者均返回独立的 4 字节 `version:u8=1 enabled:u8 interval_s:u16le`；原有空请求的 72 字节 MQTT 状态及 `0x91` 的 96 字节响应不变。配置单独保存在 NVS，默认关闭、60 秒；允许 MQTT 已启用时设置，不重启 MQTT、不修改凭据。`06` MQTT reset 同时恢复此配置；MQTT disable 保留选项，但禁止定时 MQTT 会话。
+
+只有 MQTT 已开启且该选项开启时，App 的普通 `standby()`（手动/自动待机）才进入定时上报。USB 在位维持现有待机等待行为。支持静默定时唤醒的 IAP 使用深睡，Runtime 私有监测令牌低 16 位的 bit15 区分 MQTT 与 BLE（r112 起 bit12–14 保存 0–5 的失败级别，bit0–11 保存基础周期），沿用现有通用 IAP 一次性定时策略，不更改 RTC 共享结构、Flash 布局或 App ABI。纯定时唤醒不启动 App/LCD；旧 IAP 在原任务浅睡循环中采样和上报，按键/USB/STOP 后恢复外设。通用 `standby_timer()` 和显式 `0x8E` BLE 监测行为不变，低压保护不启动 MQTT。
+
+每轮最多开放 45 秒采样/联网窗口（不含驱动初始化与关闭耗时），使用已存 Wi-Fi、Broker、TCP/TLS、凭据及 compact/full 选项。要求本轮新采样，状态/完整模式光谱及 online 消息收到对应 QoS1 PUBACK 后才提前结束；队列过期清空不算成功。r112 起每轮只尝试一遍已存 Wi-Fi，全部连接失败/无已存网络时提前结束，获取 IP 前保持传感器断电。失败后释放无线、关闭受控外设继续睡眠，并增加退避级别。基础周期为 B 秒、失败级别为 F（1–5）时，失败后的完整休眠时长为 min(3600, max(B,150) × 2^F) 秒；默认 B=60 时为 5/10/20/40/60 分钟，之后维持一小时。对应 MQTT ACK 全部到达后失败级别归零，通常扣除本轮工作耗时恢复基础周期；成功但工作耗时超出周期时，再睡一个完整配置周期。按键、VBUS 或低压会中断。睡眠中不发送 offline，沿用保留的 online；发现配置的 expire_after 按休眠周期加联网预算放宽，以数据过期判断长期失联。Broker 确认不等于 HA 实体已更新。退避级别在同一 Runtime 私有 STORE0 令牌中跨定时深睡保留，不按次写 NVS；旧 IAP 浅睡循环使用同一策略。按键/VBUS/冷启动不恢复监测或退避，重新普通待机从级别 0 开始。非法失败级别 6/7 的 MQTT 令牌及携带失败位的 BLE 令牌拒绝恢复；现有 IAP 只透传令牌，无需升级。公开 4 字节 sleep-status 仍返回保存的基础周期，不能当作实际重试间隔。
+
 `0x80` 写入成功表示 NVS 已提交。连接网络需另发 `0x85 01`，以 `0x85 00` 的 `has_ip` 确认取得地址。发起切换时 BLE 或旧 STA 连接可能断开。清除只删除持久凭据。自主记录启动需要拔除 Type-C 并由运行中的 App 协作进入记录模式，启动后关闭无线链路。
 
 App 上传通过同一个 Runtime 更新事务执行。USB 以 OIAP `0x89` 封装更新 v1 帧，Wi-Fi 走 TCP 8080 的 `POST /command`，BLE 走更新特征 `…0004`。共用应用停机、尾槽写入、镜像校验及提交，Runtime 恢复继续使用 IAP。板级射频诊断需要空闲无线子系统，工厂标定写回共用一次性提交逻辑，USB 插拔诊断继续使用 USB。
@@ -185,3 +191,38 @@ API 1.55 在 `RuntimeApi` 末尾追加 `standby_timer(delay_ms, flags)` 与 `wak
   - `RUNTIME_STANDBY_NO_FADE`（2）：跳过 500 ms 背光渐暗，立即关闭背光。
   - VBUS 在位时保持供电，等待按键唤醒、达到 `delay_ms` 或拔除 Type-C；拔线后按剩余时间（至少 1000 ms）进入所选择的休眠模式。浅睡成功或在 USB 下唤醒返回 0，STOP 返回 1，硬件/合约错误返回 -1，非法参数或非入口任务返回 -2。深睡前由 Runtime 确认健康计数，避免短周期定时唤醒累计触发 3 次重启保护。
 - `wake_source()` 返回本次启动的深睡唤醒来源位图：`RUNTIME_WAKE_NORMAL`（0）、`RUNTIME_WAKE_TIMER`（1）、`RUNTIME_WAKE_KEY`（2）、`RUNTIME_WAKE_VBUS`（4）。浅睡或 USB 等待结束后返回最近一次定时待机的唤醒来源。冷启动、手动重启 App 或无法确定来源时返回 0。
+
+### r97：记录退出诊断
+
+公共命令 `0x92` 不带参数，只读返回 40 字节小端诊断：8 个 uint32（version、state、plant、session、started_ms、finished_ms、stage、attempts），再跟 2 个 int32（result、sensor_error）。未知命令按能力位图判断；此扩展不改变 RuntimeApi 函数表或现有记录响应。
+
+version=1；state=0 表示无记录，1 表示已保存开始标记但未保存结束标记，2 表示已保存结束结果。state=1 可能是仍在记录，也可能在记录期间重启，须结合当前状态判断。result 沿用记录器语义：0 按键、1 VBUS、2 STOP、负值故障。stage：1 等待按键释放、2 首次断电、3 采样间浅睡、4 传感器上电、5 采集/植物模型、6 批次提交、7 再次断电、8 最终提交、9 外设恢复。只有故障时 stage 才是失败位置；正常退出用 result 判断原因。attempts 是采样尝试次数，不是有效记录数。两项时间均为同一次 Runtime 启动内的毫秒计时，不是 UTC。
+
+诊断保存在 NVS `ts_record3/last_run`，每个会话仅开始和结束各写一次，不逐样本写 NVS。查询不依赖打开或扫描 App 尾部日志；诊断存储失败不影响正常记录。保存的故障结果在后续普通深睡或重启后仍可读取，避免 RAM `last_error` 清零掩盖退出原因。
+
+### r98：记录中断后的首份复位原因
+
+`0x92` 保持40字节布局。新建会话诊断version=2，仍可读取旧version=1。新增state=3表示在记录没有正常结束时发生了重启；此状态下result是IAP在RTC中保留的原始ESP-IDF `esp_reset_reason_t`，不是记录器错误码，也不是Runtime交接的原始复位码12。stage=0表示故障阶段未知，attempts及finished_ms不作为中断时采样次数或结束时间使用；实际留存样本读取Flash记录。
+
+Runtime在消费唤醒状态之前将version2/state1转换为state3并保存NVS。后续启动不覆盖该会话的首份原因。新会话重新准备诊断；旧version1未结束标记不转换，避免升级本身被误认作旧记录的故障原因。不改变IAP或RTC契约，不逐样本写NVS。
+
+### r100：浅睡与外设上电阶段
+
+新建诊断version=3，`0x92`仍为40字节并兼容读取旧版本。state3时stage为复位前最后写入的阶段（0表示未知）：0x101即将调用浅睡；0x102浅睡函数已返回；0x201外设电源接通前；0x202已接通、等待稳定；0x203稳压等待完成；0x204准备初始化传感器；0x205传感器初始化返回；0x501外设关闭前；0x502外设关闭完成。阶段只写现有RTC启动诊断字段，不逐样本写NVS，不修改睡眠或欠压参数。它标识最后到达的位置，不能独自证明该阶段是压降来源。正常state2的stage仍沿用r97定义。
+
+
+### HA 持久总开关（Runtime r116 起）
+
+复用 `RUNTIME_COMMAND_HA_MQTT`（0x90），子命令 `0C`：
+
+- `0C`：只读已确认的持久关闭状态，不启动无线。
+- `0C paused:u8`：paused=1 持久关闭所有 HA 自动上报，0 解除；非法参数/长度返回 4，忙或存储失败返回 7。
+- 成功返回四字节 `version:u8=2 paused:u8 reserved:u16=0`。版本 2 声明跨重启持久化；r113–r115 的版本 1 仅在 RAM 暂停，不能作为持久控制使用。USB/Wi-Fi/BLE 和 App query_read 共用请求。
+
+状态保存在 `tinyspec_ha/paused`（u8）。先提交 NVS，成功后更新 RAM 门控并关闭 MQTT；失败保持原状态。同值写入在已确认存储状态下不重复提交。不同时持有 HA 与 MQTT 互斥锁。MQTT reset 只重置其原有 Broker/低功耗配置，不解除独立总开关。
+
+NVS 初始化完成后立即加载总开关，先于 ha_monitor_resume、board/radio/App 启动。关闭时清除并拒绝恢复 MQTT/BTHome 的遗留定时令牌；整个冷启动、普通深睡唤醒及 App 重启均保持关闭。键不存在按旧配置兼容为允许，各自的默认开关不变；读取错误、非法保存值或互斥锁初始化失败时阻止上报，未确认存储的查询返回 7，不把不确定状态标成“已保存”。
+
+关闭优先于各自的 enable：后台 MQTT 有效判断、休眠 MQTT 周期、BTHome live 查询及新建独立监测均受总开关门控。暂停前保存的各自状态保留，恢复总开关不自动打开原本关闭的项目，也不重新布防取消的监测。MQTT 原 72 字节状态仍返回保存的 enabled，须结合 0C 判断实际允许发布。用户主动 GATT/HTTP/USB 管理仍可使用；从 HA 标签操作会先结束原连接页服务，从其他入口修改时 BTHome 广播载荷沿原刷新生命周期撤下。
+
+完整 hello v172 页面标明 `REPORTING OFF (SAVED)`、重启仍保持关闭。界面与 SDK 在写前要求版本 2，旧版本提示升级且不执行临时写入。现有 RuntimeApi 1.56、App/Flash 布局及 IAP 共享契约不变，不要求更新 IAP。无新字段改变 0x91 连接状态尺寸。
