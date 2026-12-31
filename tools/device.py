@@ -827,7 +827,7 @@ def prepare_factory_watch(c):
             print(f"Migrating tinySpec layout {installed['layout']} -> {a.p['layout']}; replacing Runtime/App.",flush=True)
         else:
             print('No tinySpec IAP found; replacing foreign/blank firmware.',flush=True)
-        # Factory station intentionally skips full backups; preserve calibration in place.
+        # Factory installs skip full backups; preserve and verify calibration in place.
         cal_start=plan['cal_start'];cal_end=plan['cal_end']
         calibration=esp.read_flash(cal_start,cal_end-cal_start)
         if len(calibration)!=cal_end-cal_start or hashlib.md5(calibration,usedforsecurity=False).hexdigest()!=esp.flash_md5sum(cal_start,len(calibration)):
@@ -893,7 +893,10 @@ def factory_install(c, *, erase_foreign=False, update_only=False, reflash=False,
         if resume:reset_factory_nvs(c)
     elif reflash:
         print('Factory stage 1/3: entering ROM and reflashing IAP', flush=True)
-        flash_iap(c, require_blank=False, initialize_nvs=True, watch_reflash=auto_iap)
+        # Classify before IAP-only geometry checks. A different layout needs a
+        # full migration, followed by the normal Runtime/App install.
+        if prepare_factory_watch(c):
+            flash_iap(c, require_blank=False, initialize_nvs=True, watch_reflash=True)
     elif resume:
         print('Factory stage 1/3: resetting user configuration; preserving installed IAP', flush=True)
         reset_factory_nvs(c)

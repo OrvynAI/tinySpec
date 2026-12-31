@@ -58,6 +58,7 @@ enum {
 #define RUNTIME_SENSOR_CRI_DIAGNOSTIC 16U
 /* API1.34 COLOR Ra is configurable; this bit identifies direct-head readings. */
 #define RUNTIME_SENSOR_RA_DIRECT 64U
+#define RUNTIME_SENSOR_UV_CORRECTED 128U /* UV values[1] is a valid factory multiplier. */
 #define RUNTIME_SENSOR_OK 0
 #define RUNTIME_SENSOR_INVALID (-1)
 #define RUNTIME_SENSOR_UNAVAILABLE (-2)
@@ -73,7 +74,11 @@ enum {
  * saturation flags remain authoritative, including in fixed-exposure reads.
  * VIS combines VISLT/VISRB. Legacy labels VIS_TL/VIS_BR described the
  * same array positions incorrectly; count/order/normalization are unchanged.
- * UV/ALS: values[0] is the raw count, other values are zero.
+ * UV/ALS: values[0] is the unchanged raw count.
+ * API 1.57 UV count=2: values[1] is Q16.16 response multiplier (65536
+ * when absent). UV_CORRECTED identifies a valid factory UV record.
+ * Apply once to exposure-normalized response before the shared UVI model.
+ * ALS retains count=1. Legacy UV count=1 implies unity, uncalibrated.
  * COLOR / FLICKER / ILLUMINANCE: see definitions above. */
 typedef struct {
  uint32_t sensor, timestamp_ms, integration_us, gain_milli, flags, count;

@@ -3,6 +3,7 @@ import getpass
 import json
 import os
 import struct
+import time
 
 from .common import InvalidResponse, kind_number, sensor_record
 from .connection import connection_requests, mqtt_requests, ha_reporting_requests
@@ -17,7 +18,7 @@ RECORDER_FIELDS = (
     'retention_seconds next_batch next_row done read_count last_error'
 ).split()
 PUBLIC_COMMANDS = {
-    'command', 'read', 'waveform', 'backlight', 'settings', 'network', 'recorder',
+    'environment', 'command', 'read', 'waveform', 'backlight', 'settings', 'network', 'recorder',
     'board', 'boot', 'app', 'flash', 'live', 'info', 'ha', 'connection', 'mqtt', 'rtc',
 }
 
@@ -48,6 +49,22 @@ def wifi_decode(data):
 def operation(args, device):
     """Yield requests one at a time, returning the decoded result."""
     command, action = args.command, args.action
+    if command == 'environment':
+        deadline = time.monotonic() + args.timeout
+        while True:
+            status, temperature, humidity, timestamp, thermal = unpack('<iiIII', (yield 0x6b, b''))
+            if status != 1 or time.monotonic() >= deadline:
+                break
+        names = {0: 'ok', 1: 'busy', -1: 'invalid', -2: 'io_error',
+                 -3: 'timeout', -4: 'crc_error', -5: 'uncalibrated'}
+        if status not in names:
+            raise InvalidResponse('Unknown AHT30 status')
+        result = {'sensor': 'AHT30', 'status': names[status], 'code': status,
+                  'thermal_flags': thermal, 'heated': bool(thermal & 1)}
+        if status == 0:
+            result.update(temperature_c=temperature / 1000,
+                          humidity_percent=humidity / 1000, timestamp_ms=timestamp)
+        return result
     if command == 'command':
         return {'hex': (yield args.op, bytes.fromhex(args.hex)).hex()}
     if command == 'rtc':

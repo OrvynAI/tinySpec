@@ -19,6 +19,15 @@ const TinySpecData = (() => {
        previous.calibration_id!==current.calibration_id) return 0;
     return (previous.ppfd_milli+current.ppfd_milli)*delta/2e12;
   }
+  function uvIndex(frame) {
+    if(!frame || frame.error || frame.flags&1 || !Array.isArray(frame.values))return null;
+    const raw=frame.values[0],gain=frame.gain_milli,time=frame.integration_us;
+    const factor=frame.values.length>=2?frame.values[1]/65536:1;
+    if(!Number.isInteger(raw)||raw<0||raw>0xfffff||!(gain>0)||!(time>0)||
+       !(factor>=1/16&&factor<=16))return null;
+    const counts=raw*18000*400000/(gain*time)*factor;
+    return Number.isFinite(counts)?Math.max(0,counts*0.0007929572620212456-4.5313114584608165):null;
+  }
   function metrics(data) {
     const color=good(data,5),lux=good(data,6),uv=good(data,2),spec=good(data,1);
     let ra=color?.values?.[5]; if(ra!==undefined)ra=ra>>>0;
@@ -85,7 +94,7 @@ const TinySpecData = (() => {
   }
   function filter(rows,from,to) {return rows.filter(r=>!from||Date.parse(r.capturedAt)>=from).filter(r=>!to||Date.parse(r.capturedAt)<=to);}
   function json(session,rows) {return JSON.stringify({schema:'tinyspec.measurements.v1',exportedAt:new Date().toISOString(),
-    units:{plant:'ppfd_milli in milli-µmol/m²/s; dose in mol/m² for the recording session',relative_spectrum:'start_nm/step_nm and 401 peak-normalized Runtime values (max 65535); device display uses 51 native 8 nm knots',device_ms:'milliseconds since Runtime boot',illuminance:'millilux',color_xy:'millionths',cct:'kelvin',ra:'signed int32 milli-points; 4294967295=inapplicable',spectral:'raw counts',uv:'raw count; not UV index',flicker:'count=1: FD_STATUS; count=8: reserved, frequency mHz, nominal Fs mHz, samples, nominal window us, modulation per mille, status, peak energy per mille; estimates only'},
+    units:{plant:'ppfd_milli in milli-µmol/m²/s; dose in mol/m² for the recording session',relative_spectrum:'start_nm/step_nm and 401 peak-normalized Runtime values (max 65535); device display uses 51 native 8 nm knots',device_ms:'milliseconds since Runtime boot',illuminance:'millilux',color_xy:'millionths',cct:'kelvin',ra:'signed int32 milli-points; 4294967295=inapplicable',spectral:'raw counts',uv:'values[0]: raw count; count>=2 values[1]: Q16 response multiplier before shared UVI model; flags128: factory UV calibrated; legacy count1: unity',flicker:'count=1: FD_STATUS; count=8: reserved, frequency mHz, nominal Fs mHz, samples, nominal window us, modulation per mille, status, peak energy per mille; estimates only'},
     note:'Experimental estimates. Available calibration IDs, relative spectra and raw readings are retained. capturedAt is the phone clock. Records live in this browser origin.',session,samples:rows},null,2);}
   function rtcRequest(op,{enabled,sources,interval,zone,utcMs,uncertainty}={}){
     const bytes=new DataView(new ArrayBuffer([2,18,10,zone===undefined?2:6,10,enabled===undefined?2:3][op]));
@@ -119,7 +128,7 @@ const TinySpecData = (() => {
       utcMs:Number(bytes.getBigInt64(20,true)),lastSyncMs:Number(bytes.getBigInt64(28,true)),
       offsetMs:offset===-(1n<<63n)?null:Number(offset),source:bytes.getUint32(56,true)};
   }
-  return {rtcRequest,rtcReply,plantFrame,plantDose,batteryPercent,displaySpectrum,spectrumRange,spectrumColors,names,waveIndices,wavelengths,smoothSpectrum,frame,good,metrics,csvCell,csv,json,filter};
+  return {uvIndex,rtcRequest,rtcReply,plantFrame,plantDose,batteryPercent,displaySpectrum,spectrumRange,spectrumColors,names,waveIndices,wavelengths,smoothSpectrum,frame,good,metrics,csvCell,csv,json,filter};
 })();
 if(typeof module!=='undefined')module.exports=TinySpecData;
 if(typeof document!=='undefined') (async()=>{
@@ -1107,10 +1116,7 @@ if(typeof document!=='undefined') (async()=>{
     const frame=connected?D.good(latest,2):null;
     const saturated=!!(frame?.flags&1);
     const exposure=frame?.gain_milli>0&&frame?.integration_us>0;
-    // Experimental SHSE-UV daylight fit, 2026-12-01; linear extrapolation, negative UVI clamped to zero.
-    const counts=exposure?frame.values[0]*18000*400000/(frame.gain_milli*frame.integration_us):null;
-    const calibrated=counts!==null&&Number.isFinite(counts)&&frame.values[0]>=0&&frame.values[0]<=0xfffff;
-    const uvi=calibrated&&!saturated?Math.max(0,counts*0.0007929572620212456-4.5313114584608165):null;
+    const uvi=D.uvIndex(frame);
     const displayed=uvi===null?null:uvi.toFixed(1);
     const rounded=displayed===null?null:Math.round(Number(displayed));
     const bands=[{max:2,label:t('低')},{max:5,label:t('中等')},{max:7,label:t('高')},{max:10,label:t('很高')},{max:Infinity,label:t('极高')}];

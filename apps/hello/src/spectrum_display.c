@@ -763,7 +763,8 @@ static void draw_uv(const RuntimeApi *api,const RuntimeSensorReading *frame,int3
  unsigned tenths=0;
  int state=saturated?6:5;
  if(fresh && !saturated) {
-  if(shse_uv_tenths(frame->values[0],frame->gain_milli,frame->integration_us,&tenths)) {
+  if(shse_uv_tenths_calibrated(frame->values[0],frame->gain_milli,frame->integration_us,
+      frame->count>=2?frame->values[1]:65536U,&tenths)) {
    unsigned band=0;
    while(band<4 && tenths>=limits[band])band++;
    char *p=number(index,tenths/10U);

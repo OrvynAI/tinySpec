@@ -43,6 +43,7 @@ make runtime-install PORT=/dev/cu.usbmodemXXXX
 - [开发与发布](Docs/SDK.md)
 - [API 与生命周期](Docs/SDK_API.md)
 - [电脑端蓝牙、Wi-Fi 与 USB 控制工具](Docs/HOST_SDK.md)
+- [AHT30 温湿度与 I²C 探测协议](Docs/AHT30.md)
 - [第三方资源](Docs/SDK_THIRD_PARTY.md)
 - [许可证范围](sdk/LICENSING.md)
 

@@ -47,7 +47,10 @@ static int glass_read(const RuntimeApi *api,GlassSample *out)
     (glass_state==0 || (int32_t)(u.timestamp_ms-glass_requested)>0) &&
     (uint32_t)(api->millis()-u.timestamp_ms)<2000) {
   out->uv_valid=1;
+  uint32_t uv_factor=u.count>=2?u.values[1]:65536U;
+  if(uv_factor<4096U || uv_factor>1048576U)return 0;
   out->uv=u.values[0]>=20?spectrum_div(spectrum_div((uint64_t)u.values[0]*1000000000000ULL,u.integration_us),u.gain_milli):0;
+  out->uv=(out->uv*(uint64_t)uv_factor+32768U)>>16;
  }
  return 1;
 }

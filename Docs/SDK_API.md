@@ -226,3 +226,12 @@ NVS 初始化完成后立即加载总开关，先于 ha_monitor_resume、board/r
 关闭优先于各自的 enable：后台 MQTT 有效判断、休眠 MQTT 周期、BTHome live 查询及新建独立监测均受总开关门控。暂停前保存的各自状态保留，恢复总开关不自动打开原本关闭的项目，也不重新布防取消的监测。MQTT 原 72 字节状态仍返回保存的 enabled，须结合 0C 判断实际允许发布。用户主动 GATT/HTTP/USB 管理仍可使用；从 HA 标签操作会先结束原连接页服务，从其他入口修改时 BTHome 广播载荷沿原刷新生命周期撤下。
 
 完整 hello v172 页面标明 `REPORTING OFF (SAVED)`、重启仍保持关闭。界面与 SDK 在写前要求版本 2，旧版本提示升级且不执行临时写入。现有 RuntimeApi 1.56、App/Flash 布局及 IAP 共享契约不变，不要求更新 IAP。无新字段改变 0x91 连接状态尺寸。
+
+
+## API 1.57：UV 逐台响应倍率与环境查询
+
+UV 的 RuntimeSensor 帧 `count=2`：`values[0]` 保持未修改的 ADC 原始计数，`values[1]` 为 Q16.16 响应倍率；flags bit7（128）表示存在有效逐台 UV 标定。无有效记录使用单位倍率 65536。先按实际增益和积分时间归一化，再应用倍率一次；不要同时修改原始计数和最终读数而重复校正。hello 的 UV/UVI、热点 Web 与 GLASS UV 响应使用同一规则。旧 API 的单值帧可按单位倍率读取；新 hello v173 要求 API 1.57 配套 Runtime。该倍率是相同光场下的响应传递，不代表外部 UV 真值或跨光源精度验收。
+
+通用查询新增 `0x6b` 环境采集与 `0x6c` I²C 地址探测，USB/Wi-Fi/BLE 和 App `query_read` 共用。环境查询无载荷，固定返回 20 字节 `<iiIII>`，包含采集状态、温度 m°C、湿度 0.001 %RH、时间戳和独立受热标志；状态 0 才有有效数值，受热标志不屏蔽读数。首次调用触发采集，后续轮询取结果。详见 [AHT30 协议](AHT30.md)，包括状态码、热估计限制与命令示例。当前 hello 没有温湿度页面。
+
+legacy 与 ble-v2 必须使用各自匹配的 Runtime/App；本次不改变 boot_profile_id，无需为 API 更新改写 IAP。两布局分别使用 profile_id 1414742923 / 1414742924。App RAM 地址以本次冻结 sdk.json 为准，已有自定义 App 应重新构建。

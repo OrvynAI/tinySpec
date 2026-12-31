@@ -14,7 +14,7 @@
  * Log borrows bytes only for the call; USB delivery is best-effort and
  * a full Runtime queue drops logs without blocking the App. Apps must release all resources before return. */
 #include "runtime_ir.h"
-#define RUNTIME_API_VERSION 0x00010038U
+#define RUNTIME_API_VERSION 0x00010039U
 #define RUNTIME_CAP_DISPLAY 1U
 #define RUNTIME_CAP_BOARD 2U
 #define RUNTIME_CAP_SPECTRAL 4U
@@ -169,6 +169,13 @@ typedef struct {
 #define RUNTIME_QUERY_CAPABILITIES 0x66U
 #define RUNTIME_QUERY_SETTINGS 0x67U
 #define RUNTIME_QUERY_IR 0x69U
+#define RUNTIME_QUERY_ENVIRONMENT 0x6bU
+/* Empty request, fixed 20-byte <iiIII> response: sensor status, mC,
+ * milli-%RH, timestamp, thermal flags. Sensor status 0 retains raw values
+ * even when heated; App owns display policy. Clear thermal flag means below
+ * an empirical threshold, not verified accuracy. Unknown history is heated. */
+#define RUNTIME_ENVIRONMENT_THERMAL_HEATED 1U
+#define RUNTIME_QUERY_I2C_PROBE 0x6cU
 #define RUNTIME_QUERY_OPCODE_BITMAP_SIZE 32U
 #define RUNTIME_REMOTE_KEY_COMMAND 0x64U
 #define RUNTIME_REMOTE_KEY_CLICK 1U

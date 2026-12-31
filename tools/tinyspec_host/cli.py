@@ -17,7 +17,7 @@ def emit(value): print(json.dumps(value, ensure_ascii=False), flush=True)
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('command', choices=['scan','capabilities','info','read','stream','waveform','backlight',
-        'live','settings','network','recorder','board','boot','app','iap','update','command','flash','ha','connection','mqtt','rtc'])
+        'live','settings','network','recorder','board','boot','app','iap','update','command','environment','flash','ha','connection','mqtt','rtc'])
     p.add_argument('action', nargs='?')
     p.add_argument('--transport', choices=['ble','wifi','usb'], required=True)
     p.add_argument('--device', default='', help='BLE name/address; ambiguous selection is rejected')
@@ -81,6 +81,8 @@ def run_public(args, client, device):
         request = next(workflow)
         while True:
             reply = client.update_exchange(request) if updating else client.command(*request)
+            if args.command == 'environment' and reply[:4] == b'\x01\x00\x00\x00':
+                time.sleep(0.02)
             request = workflow.send(reply)
     except StopIteration as done:
         return done.value
@@ -96,6 +98,8 @@ async def run_public_ble(args, client):
         request = next(workflow)
         while True:
             reply = await client.update_exchange(request) if updating else await client.command(*request)
+            if args.command == 'environment' and reply[:4] == b'\x01\x00\x00\x00':
+                await asyncio.sleep(0.02)
             request = workflow.send(reply)
     except StopIteration as done:
         return done.value

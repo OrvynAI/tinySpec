@@ -1,7 +1,7 @@
 {
   "app_id": "0x1001",
-  "app_version": 172,
-  "min_runtime_api": "0x00010036",
+  "app_version": 173,
+  "min_runtime_api": "0x00010039",
   "required_capabilities": [
     "wifi",
     "ble"

@@ -6,7 +6,7 @@
       "profile": {
         "target": "esp32c3",
         "board": "tinyspec-c3",
-        "profile_id": 1414742920,
+        "profile_id": 1414742923,
         "idf_commit": "fff9895c82d744c7237be8847347bdd1b07c6643",
         "flash_size": 4194304,
         "mmu_page": 65536,
@@ -23,7 +23,7 @@
         "stack_min": 4096,
         "stack_default": 12288,
         "stack_max": 16384,
-        "api_version": 65592,
+        "api_version": 65593,
         "flash_mode": "dio",
         "flash_frequency": "40m",
         "compiler_version": "15.2.0",
@@ -63,12 +63,12 @@
         "calibration_size": 4096,
         "layout": "legacy"
       },
-      "ram_base": 1070218432,
+      "ram_base": 1070203600,
       "arch": "rv32imc_zicsr_zifencei",
       "abi": "ilp32",
-      "runtime_sha256": "095a7fbbb321c2c7ceaa12cef3c548d900ffd139bf1a9e621f92d5b1640384d3",
+      "runtime_sha256": "44a1d56c4bee65786e7e834ba881105ae5e9457f313d176533e0fac0fa73587d",
       "official_app": "hello",
-      "official_app_version": 172,
+      "official_app_version": 173,
       "firmware_directory": "firmware/legacy"
     },
     "ble-v2": {
@@ -76,7 +76,7 @@
       "profile": {
         "target": "esp32c3",
         "board": "tinyspec-c3",
-        "profile_id": 1414742921,
+        "profile_id": 1414742924,
         "idf_commit": "fff9895c82d744c7237be8847347bdd1b07c6643",
         "flash_size": 4194304,
         "mmu_page": 65536,
@@ -93,7 +93,7 @@
         "stack_min": 4096,
         "stack_default": 12288,
         "stack_max": 16384,
-        "api_version": 65592,
+        "api_version": 65593,
         "flash_mode": "dio",
         "flash_frequency": "40m",
         "compiler_version": "15.2.0",
@@ -114,12 +114,12 @@
         "calibration_size": 4096,
         "layout": "ble-v2"
       },
-      "ram_base": 1070203632,
+      "ram_base": 1070203648,
       "arch": "rv32imc_zicsr_zifencei",
       "abi": "ilp32",
-      "runtime_sha256": "2b8f5a03d0292e807473705d6ce2b0d06174cc8863c3c87f422a325248375f9e",
+      "runtime_sha256": "f1a67b9f5557020437020a162ba9ee4c35470359be478859bc9b7f6fcde77a8c",
       "official_app": "hello",
-      "official_app_version": 172,
+      "official_app_version": 173,
       "firmware_directory": "firmware/ble-v2"
     }
   }
