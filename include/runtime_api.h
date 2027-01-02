@@ -14,7 +14,8 @@
  * Log borrows bytes only for the call; USB delivery is best-effort and
  * a full Runtime queue drops logs without blocking the App. Apps must release all resources before return. */
 #include "runtime_ir.h"
-#define RUNTIME_API_VERSION 0x00010039U
+#include "runtime_key.h"
+#define RUNTIME_API_VERSION 0x0001003aU
 #define RUNTIME_CAP_DISPLAY 1U
 #define RUNTIME_CAP_BOARD 2U
 #define RUNTIME_CAP_SPECTRAL 4U
@@ -153,6 +154,10 @@ typedef struct {
   * or most recent successful light-sleep/USB wait wake, or
   * RUNTIME_WAKE_NORMAL (0) if unknown. */
  uint32_t (*wake_source)(void);
+ /* API 1.58: nonblocking physical gestures, App task only. RESET discards
+  * previous gestures; READ returns a recognized event or latest sampled state. No I2C,
+  * display lock, delay, or App callback. Negative error leaves output intact. */
+ int32_t (*read_key)(uint32_t op,RuntimeKeyEvent *,uint32_t size);
 } RuntimeApi;
 
 #define RUNTIME_STANDBY_SHOW_IAP_SPLASH 0U

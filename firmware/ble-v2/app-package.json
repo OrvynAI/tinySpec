@@ -1,18 +1,18 @@
 {
   "target": "esp32c3",
   "board": "tinyspec-c3",
-  "profile": 1414742924,
+  "profile": 1414742926,
   "layout": "ble-v2",
   "boot_profile": 1414742922,
-  "ram_base": 1070203648,
-  "size": 346921,
-  "crc32": 2519473365,
-  "sha256": "11167c612a194ac7bbaada1326875b04c513646e33dfbc0027be66f8188af81a",
-  "runtime_sha256": "f1a67b9f5557020437020a162ba9ee4c35470359be478859bc9b7f6fcde77a8c",
+  "ram_base": 1070202848,
+  "size": 346949,
+  "crc32": 662084987,
+  "sha256": "ab8bfe3aa7e8cb565b8310b2322cbf34c2aa0d9eafbebff6aef091126da8b501",
+  "runtime_sha256": "cd425eff3e49e724647a6ef3c6afb98ef9cc3deab40298ac8d3c5a427fb4c331",
   "manifest": {
     "app_id": "0x1001",
-    "app_version": 173,
-    "min_runtime_api": "0x00010039",
+    "app_version": 175,
+    "min_runtime_api": "0x0001003a",
     "required_capabilities": [
       "wifi",
       "ble"

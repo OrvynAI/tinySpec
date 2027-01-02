@@ -235,3 +235,13 @@ UV 的 RuntimeSensor 帧 `count=2`：`values[0]` 保持未修改的 ADC 原始�
 通用查询新增 `0x6b` 环境采集与 `0x6c` I²C 地址探测，USB/Wi-Fi/BLE 和 App `query_read` 共用。环境查询无载荷，固定返回 20 字节 `<iiIII>`，包含采集状态、温度 m°C、湿度 0.001 %RH、时间戳和独立受热标志；状态 0 才有有效数值，受热标志不屏蔽读数。首次调用触发采集，后续轮询取结果。详见 [AHT30 协议](AHT30.md)，包括状态码、热估计限制与命令示例。当前 hello 没有温湿度页面。
 
 legacy 与 ble-v2 必须使用各自匹配的 Runtime/App；本次不改变 boot_profile_id，无需为 API 更新改写 IAP。两布局分别使用 profile_id 1414742923 / 1414742924。App RAM 地址以本次冻结 sdk.json 为准，已有自定义 App 应重新构建。
+
+## API 1.58：Runtime 实体按键手势
+
+`read_key(op, RuntimeKeyEvent *, size)` 仅供 App 入口任务使用，非阻塞；返回 0 成功，-1 为无效参数，-2 为非入口任务或 STOP，错误不修改输出。公开常量见 `runtime_key.h`。Runtime 每 5 ms 独立采样并做 20 ms 稳定去抖，识别 PRESS、RELEASE、CLICK、DOUBLE、TRIPLE、LONG、STANDBY；App 消费事件后执行页面动作，采样器不访问 App 内存、不绘图、不访问传感器。没有事件时返回 NONE 和当前稳定状态。`at` 是去抖通过或识别时的毫秒时间戳，按 uint32 回绕。
+
+默认短按最短 30 ms，单/双击窗口保持 350 ms，普通长按 800 ms；单击有效释放后 650 ms 内再次按下、按住 1500 ms 发 STANDBY，即使前一个 CLICK 已经被消费也保留接续关系。三次有效短按发 TRIPLE，取消待定双击。`op` 可附加 GLASS 策略：短按最短 20 ms，单击释放即发、多击窗口 450 ms；BASIC 策略：短按释放即发、800 ms 长按，禁用多击/待机组合，适用于提示与唤醒页。
+
+flags 的 DOWN 是事件发生时按下状态，MORE 要求先排空事件，BUSY 表示实体序列仍占用按键、应拒绝混入遥控；COMBO 标识接续按下，VALID 标识有效短按释放。SYNC 表示会话重置或溢出，App 须清除旧手势状态，若 DOWN 则消耗当前按住直至松开，不执行新的页面动作。`op` 的 RESET 丢弃旧事件；策略变化自动重置。固定 64 事件队列溢出时丢弃不完整序列并报告 SYNC。普通/定时待机、低功耗记录及 App 退出暂停采集，恢复读取重新同步，避免睡眠或旧 App 的事件泄漏到新会话。
+
+完整 hello v174 要求 API 1.58 / Runtime r123；需配套重建 Runtime/App，boot_profile_id、Flash 写入边界及 RTC 契约不变，无需更新 IAP。独立任务采样仍受系统整体调度、关中断和缓存禁用影响，不能解释成硬件同步捕获或无条件不漏按的保证。

@@ -193,7 +193,8 @@ int app_main(const RuntimeApi *api)
  int has_sleep_state=api->version>=0x10010 &&
   api->size>=offsetof(RuntimeApi,save_sleep_state)+sizeof(api->save_sleep_state);
  unsigned page=has_sleep_state && api->take_sleep_state?api->take_sleep_state():0;
- int calibration_resume=page==0x86;
+ int update_resume=page==0x87;
+ int calibration_resume=page==0x86 || update_resume;
  if(calibration_resume)page=6;
  if(page>APP_PAGE_IR)page=0;
  RuntimeSettings preferences=app_preferences(api);
@@ -219,6 +220,9 @@ int app_main(const RuntimeApi *api)
  uint32_t released_at=0;
  unsigned remote_gesture=0;
  uint32_t remote_started=0;
+ const int has_runtime_keys=api->version>=0x1003a &&
+  api->size>=offsetof(RuntimeApi,read_key)+sizeof(api->read_key) && api->read_key;
+ int reset_runtime_keys=1;
  const int has_remote_key=api->version>=0x10031 &&
   api->size>=offsetof(RuntimeApi,take_remote_key)+sizeof(api->take_remote_key) && api->take_remote_key;
  const int has_page_status=api->version>=0x10033 &&
@@ -231,7 +235,22 @@ int app_main(const RuntimeApi *api)
   page_demand(api,(charging_view || remote_standby)?3:page,preferences.backlight_auto,screen_off || remote_standby);
   if(!screen_off && !remote_standby && page!=APP_PAGE_FLASH)auto_backlight_poll(api);
   uint32_t sampled_at=api->millis();
-  int key_down=api->key_pressed();
+  RuntimeKeyEvent key_event={0};
+  int key_down;
+  if(has_runtime_keys) {
+   uint32_t policy=(page==9?RUNTIME_KEY_GLASS:0) |
+    ((screen_off || charging_view || remote_standby)?RUNTIME_KEY_BASIC:0);
+   int32_t result=api->read_key(policy|(reset_runtime_keys?RUNTIME_KEY_RESET:0),&key_event,sizeof(key_event));
+   reset_runtime_keys=0;
+   if(result<0){api->sleep_ms(10);continue;}
+   key_down=(key_event.flags&RUNTIME_KEY_DOWN)!=0;
+   if(key_event.flags&RUNTIME_KEY_SYNC) {
+    holding=long_press=key_down;pending_click=combo=double_click=recent_click=0;
+    if(page==0)spectrum_hold_abort_pending();
+   }
+   if(!key_down && key_event.gesture==RUNTIME_KEY_NONE)holding=0;
+   if(key_down || key_event.gesture || (key_event.flags&RUNTIME_KEY_BUSY))last_activity=sampled_at;
+  } else key_down=api->key_pressed();
   if(has_remote_key) {
    /* Do not add a virtual pulse to a physical gesture or an earlier click.
     * A real press immediately takes priority. */
@@ -239,7 +258,7 @@ int app_main(const RuntimeApi *api)
    const unsigned available=remote_page_mask(api,&preferences)|(1U<<page);
    if(has_page_status)api->publish_app_page(page,available);
    unsigned remote_ready=0;
-   if(!key_down && !remote_gesture && !holding && !pending_click && !charging_wait_release &&
+   if(!key_down && !(key_event.flags&RUNTIME_KEY_BUSY) && !remote_gesture && !holding && !pending_click && !charging_wait_release &&
       (!recent_click || sampled_at-released_at>STANDBY_CLICK_GAP_MS)) {
     remote_ready=1U|(available<<1);
    }
@@ -329,7 +348,10 @@ int app_main(const RuntimeApi *api)
     last_activity=sampled_at;
     continue;
    }
-   if(requested) {remote_started=sampled_at;remote_gesture=requested;}
+   if(has_runtime_keys && requested>=RUNTIME_REMOTE_KEY_CLICK && requested<=RUNTIME_REMOTE_KEY_LONG_PRESS) {
+    key_event=(RuntimeKeyEvent){sampled_at,requested==RUNTIME_REMOTE_KEY_CLICK?RUNTIME_KEY_CLICK:
+     requested==RUNTIME_REMOTE_KEY_DOUBLE_CLICK?RUNTIME_KEY_DOUBLE:RUNTIME_KEY_LONG,0};
+   } else if(requested) {remote_started=sampled_at;remote_gesture=requested;}
    if(remote_gesture) {
     const uint32_t elapsed=sampled_at-remote_started;
     if(remote_gesture==RUNTIME_REMOTE_KEY_LONG_PRESS) {
@@ -363,7 +385,7 @@ int app_main(const RuntimeApi *api)
   }
   if(!screen_off && charging_view) {
    if(key_down) {
-    charging_view=0;charging_dismissed=charging_wait_release=1;
+    charging_view=0;charging_dismissed=charging_wait_release=1;reset_runtime_keys=1;
     holding=long_press=pending_click=combo=double_click=recent_click=0;
     focus_page(api,page);spectrum_display_show(api,page);last_activity=sampled_at;
     goto poll_services;
@@ -433,7 +455,7 @@ int app_main(const RuntimeApi *api)
      remote_notice=1;
      remote_notice_at=sampled_at;
      remote_notice_draw(api,wifi_setup_has_client(api),ble_console_connected());
-     holding=long_press=1;
+     holding=long_press=1;reset_runtime_keys=1;
      last_activity=sampled_at;
     }
     last_activity=sampled_at;
@@ -444,7 +466,7 @@ int app_main(const RuntimeApi *api)
      remote_notice_at=sampled_at;
      last_activity=sampled_at;
      if(!holding){holding=1;long_press=0;pressed_at=sampled_at;}
-     if(!long_press && (uint32_t)(sampled_at-pressed_at)>=PAGE_LONG_PRESS_MS) {
+     if(!long_press && (has_runtime_keys?key_event.gesture==RUNTIME_KEY_LONG:(uint32_t)(sampled_at-pressed_at)>=PAGE_LONG_PRESS_MS)) {
       long_press=1;
       if(has_remote_key)(void)api->take_remote_key(RUNTIME_REMOTE_REVOKE_BIT);
       remote_revoke_pulse=1;
@@ -464,7 +486,7 @@ int app_main(const RuntimeApi *api)
      continue;
     }
     if(holding) {
-     if(!long_press && (uint32_t)(sampled_at-pressed_at)>=30U) {
+     if(!long_press && (has_runtime_keys?(key_event.gesture==RUNTIME_KEY_CLICK):(uint32_t)(sampled_at-pressed_at)>=30U)) {
       (void)auto_backlight_screen_off(api);
       screen_off=1;remote_notice=0;holding=0;
       goto poll_services;
@@ -488,7 +510,7 @@ int app_main(const RuntimeApi *api)
    else if(!holding) {
     auto_backlight_screen_on(api);
     screen_off=0;
-    holding=long_press=1;
+    holding=long_press=1;reset_runtime_keys=1;
     last_activity=sampled_at;
    }
    /* Leaving USB power restores the active screen and restarts idle timing. */
@@ -498,6 +520,33 @@ int app_main(const RuntimeApi *api)
    }
    last_activity=sampled_at;
    goto poll_services;
+  }
+  if(has_runtime_keys) {
+   /* Runtime recognizes gestures independently of all page/radio work.
+    * Only page-specific actions run here on the App task. */
+   switch(key_event.gesture) {
+   case RUNTIME_KEY_PRESS:
+    holding=1;long_press=0;
+    if(page==0 && !(key_event.flags&RUNTIME_KEY_COMBO))spectrum_hold_begin(key_event.at);
+    break;
+   case RUNTIME_KEY_RELEASE:
+    holding=0;
+    if(page==0 && !(key_event.flags&RUNTIME_KEY_VALID))spectrum_hold_abort_pending();
+    break;
+   case RUNTIME_KEY_LONG:case RUNTIME_KEY_STANDBY:
+    combo=key_event.gesture==RUNTIME_KEY_STANDBY;
+    goto recognized_long_press;
+   case RUNTIME_KEY_TRIPLE: {
+    unsigned previous=app_previous_page(api,&preferences,page);
+    navigate_page(api,page,previous,has_sleep_state);page=previous;
+    break;
+   }
+   case RUNTIME_KEY_CLICK:case RUNTIME_KEY_DOUBLE:
+    pending_click=key_event.gesture==RUNTIME_KEY_DOUBLE?2:1;
+    goto recognized_click;
+   default:break;
+   }
+   goto after_key_actions;
   }
   if(key_down) {
    last_activity=sampled_at;
@@ -518,6 +567,7 @@ int app_main(const RuntimeApi *api)
    }
    uint32_t long_press_ms=combo?STANDBY_LONG_PRESS_MS:PAGE_LONG_PRESS_MS;
    if(!long_press && (uint32_t)(sampled_at-pressed_at)>=long_press_ms) {
+recognized_long_press:
     long_press=1;
     if(combo) {
      spectrum_hold_cancel();
@@ -539,6 +589,7 @@ int app_main(const RuntimeApi *api)
      page=next;
     }
    }
+   if(has_runtime_keys)goto after_key_actions;
    api->sleep_ms(page==9?5:20);
    continue;
   }
@@ -568,6 +619,7 @@ int app_main(const RuntimeApi *api)
   }
   holding=0;
   if(pending_click && (uint32_t)(sampled_at-released_at)>(page==9?GLASS_DOUBLE_CLICK_GAP_MS:MULTI_CLICK_GAP_MS)) {
+recognized_click:;
    int settled=pending_click;
    pending_click=0;
    if(settled==2) {
@@ -587,8 +639,12 @@ int app_main(const RuntimeApi *api)
    } else if(page==3 || page==6)switch_connection_tab(api,&page);
    else spectrum_display_toggle_hold(api);
   }
+after_key_actions:
   if(wifi_setup_is_active(api) || ble_console_connected() || page==APP_PAGE_FLASH)last_activity=sampled_at;
-  if(preferences.idle_timeout_s && (uint32_t)(sampled_at-last_activity)>=preferences.idle_timeout_s*1000U) {
+  /* A one-shot update BLE return must time out even when the
+   * normal user idle preference is disabled or shorter than five minutes. */
+  uint32_t idle_timeout_ms=update_resume?300000U:preferences.idle_timeout_s*1000U;
+  if(idle_timeout_ms && (uint32_t)(sampled_at-last_activity)>=idle_timeout_ms) {
 idle_standby:
    if(has_remote_key)(void)api->take_remote_key(0);
    spectrum_hold_cancel();
@@ -608,6 +664,7 @@ idle_standby:
    last_activity=api->millis();
   }
 poll_services:
+  if(has_runtime_keys && (key_event.flags&RUNTIME_KEY_MORE))continue;
   if(charging_view) {
    /* Runtime acquisition and USB management keep running; avoid measurement
     * page painters overwriting the charging overlay. */
